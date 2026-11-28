@@ -571,7 +571,7 @@ In practice, it is enough to balance compute efficiency and semantic completenes
 <details>
 <summary>Instructions & Recommended Training Schemes</summary>
 
-* `minimind-3` main branch recommends using the staged training combination of `pretrain_t2t` + `sft_t2t` + `rlaif/agent_rl`.
+* `minimind-3` main branch recommends using the staged training combination of `pretrain_t2t` + `sft_t2t` + `rlaif/agent_rl`. Here `rlaif/agent_rl` means two alternative paths for the third stage, not two mandatory steps: `rlaif` uses `train_ppo.py` / `train_grpo.py` (`rlaif.jsonl`), while `agent_rl` uses `train_agent.py` (`agent_rl.jsonl`). Both default to starting from the `full_sft` weights, so you can choose either one for your target; the GRPO and Agent-CISPO comparisons in the evaluation section are independent branches trained from the SFT weights.
 
 * For the fastest speed to implement a Zero model from scratch, it is recommended to use the data combination of `pretrain_t2t_mini.jsonl` + `sft_t2t_mini.jsonl`
 
