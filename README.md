@@ -572,7 +572,7 @@ MiniMind训练数据集下载地址： [ModelScope](https://www.modelscope.cn/da
 <details>
 <summary>说明 & 推荐训练方案</summary>
 
-* `minimind-3` 主线推荐采用 `pretrain_t2t` + `sft_t2t` + `rlaif/agent_rl` 的阶段式训练组合。
+* `minimind-3` 主线推荐采用 `pretrain_t2t` + `sft_t2t` + `rlaif/agent_rl` 的阶段式训练组合。这里的 `rlaif/agent_rl` 表示第三阶段的两条可选路径，不是必须依次执行的两步：`rlaif` 对应 `train_ppo.py` / `train_grpo.py`（`rlaif.jsonl`），`agent_rl` 对应 `train_agent.py`（`agent_rl.jsonl`）。两者默认都从 `full_sft` 权重出发，可按目标二选一；后文评估部分的 GRPO 与 Agent-CISPO 也是分别从 SFT 权重训练的独立分支。
 
 * 想要最快速度从0实现Zero模型，推荐使用`pretrain_t2t_mini.jsonl` + `sft_t2t_mini.jsonl` 的数据组合
 
