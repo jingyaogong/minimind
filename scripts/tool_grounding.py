@@ -5,6 +5,7 @@ import re
 from collections import Counter
 from decimal import Decimal
 from functools import partial
+from scripts.tool_calls import visible_answer
 
 
 # Deliberately synthetic. The changed fixture keeps the question and tool schema identical.
@@ -97,7 +98,7 @@ def grade_weather(city, scenario, answer, messages):
 
     observed = successes[-1][1] if successes else {}
     retried = bool(errors and successes and errors[0] < successes[-1][0])
-    visible = re.sub(r"<think>.*?(?:</think>|$)", "", answer or "", flags=re.S).rsplit("</think>", 1)[-1].strip()
+    visible = visible_answer(answer or "")
     record = parse_record(visible)
     temperature_text = visible if record is None else (record["temperature"] or "")
     condition_text = visible if record is None else (record["condition"] or "")

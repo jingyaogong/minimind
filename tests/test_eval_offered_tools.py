@@ -85,6 +85,13 @@ class OfferedToolsTest(unittest.TestCase):
                     self.assertIn("error", dispatch("calculate_math", args))
             self.assertNotIn("error", dispatch("get_current_time", {}))
 
+    def test_tool_argument_text_preserves_literal_thought_delimiters(self):
+        text = "translate the literal tags <think> and </think>"
+        block = "<tool_call>" + json.dumps({"name": "translate_text", "arguments": {"text": text}}) + "</tool_call>"
+        self.assertEqual(evaluation.parse_tool_calls(block)[0]["arguments"]["text"], text)
+        self.assertEqual(evaluation.parse_tool_calls("<think>" + block), [])
+        self.assertEqual(evaluation.parse_tool_calls("<tool_<think>note</think>call>" + block.split(">", 1)[1]), [])
+
     def test_web_chat_executes_only_the_checked_tools_and_visible_calls(self):
         from streamlit.testing.v1 import AppTest
         from transformers import AutoModelForCausalLM, AutoTokenizer

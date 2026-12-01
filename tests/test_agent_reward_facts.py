@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from trainer import train_agent as agent
 import torch
@@ -23,37 +23,49 @@ def score(calls, answer, targets):
 
 
 class AgentRewardFactsTest(unittest.TestCase):
-    def test_training_uses_recorded_execution_results_and_can_reward_recovery(self):
+    def replay(self, outputs, thinking_ratio=0, targets=("4",), reward_model=None):
         tokenizer = AutoTokenizer.from_pretrained(str(Path(__file__).resolve().parents[1] / "model"))
         math_tool = next(t for t in agent.TOOLS if t["function"]["name"] == "calculate_math")
         prompts = [[{"role": "user", "content": "2+2?"}]]
+        turns = iter(outputs)
+
+        def generate(**kwargs):
+            text = next(turns)
+            ids = torch.tensor([tokenizer(text, add_special_tokens=False).input_ids + [tokenizer.eos_token_id]])
+            return SimpleNamespace(completions=[text], completion_ids=ids, completion_mask=torch.ones_like(ids),
+                                   per_token_logps=torch.zeros_like(ids, dtype=torch.float32))
+
+        receipts = []
+        with patch.object(agent, "execute_tool", wraps=agent.execute_tool) as dispatch:
+            batch = agent.rollout_batch(SimpleNamespace(rollout=generate), tokenizer, prompts, [[math_tool]], 1,
+                                        thinking_ratio=thinking_ratio, device="cpu", tool_outcomes_batch=receipts)
+            value = agent.calculate_rewards(["2+2?"], batch[0], [targets], [[math_tool]], 1, reward_model, device="cpu",
+                                            turn_outputs_batch=batch[6], unfinished_batch=batch[7],
+                                            tool_outcomes_batch=receipts).item()
+            self.assertEqual(dispatch.call_count, len(receipts[0]))
+        self.assertEqual(batch[0][0], outputs[-1])
+        self.assertEqual(batch[6][0], outputs)
+        return receipts[0], value, batch[7][0]
+
+    def test_training_uses_recorded_execution_results_and_can_reward_recovery(self):
         good = call("calculate_math", expression="2+2")
         bad = call("calculate_math", expression="2+")
         hidden = f"<think>{bad}</think>"
         answer = "答案是4。"
 
-        def run(outputs):
-            turns = iter(outputs)
+        self.assertEqual(self.replay([hidden + good, answer]), ([True], 3.0, False))
+        self.assertEqual(self.replay([bad, answer]), ([False], 2.0, False))
+        self.assertEqual(self.replay([bad, good, answer]), ([False, True], 2.5, False))
 
-            def generate(**kwargs):
-                text = next(turns)
-                ids = torch.tensor([tokenizer(text, add_special_tokens=False).input_ids + [tokenizer.eos_token_id]])
-                return SimpleNamespace(completions=[text], completion_ids=ids, completion_mask=torch.ones_like(ids),
-                                       per_token_logps=torch.zeros_like(ids, dtype=torch.float32))
-
-            receipts = []
-            with patch.object(agent, "execute_tool", wraps=agent.execute_tool) as dispatch:
-                batch = agent.rollout_batch(SimpleNamespace(rollout=generate), tokenizer, prompts, [[math_tool]],
-                                            1, thinking_ratio=0, device="cpu", tool_outcomes_batch=receipts)
-                value = agent.calculate_rewards(["2+2?"], batch[0], [["4"]], [[math_tool]], 1, device="cpu",
-                                                turn_outputs_batch=batch[6], unfinished_batch=batch[7],
-                                                tool_outcomes_batch=receipts).item()
-                self.assertEqual(dispatch.call_count, len(receipts[0]))
-            return receipts[0], value
-
-        self.assertEqual(run([hidden + good, answer]), ([True], 3.0))
-        self.assertEqual(run([bad, answer]), ([False], 2.0))
-        self.assertEqual(run([bad, good, answer]), ([False, True], 2.5))
+    def test_unclosed_reasoning_neither_dispatches_nor_earns_an_answer_reward(self):
+        query = call("calculate_math", expression="2+2")
+        for ratio, text in ((1, query), (0, "<think>示例：" + query), (1, "答案是 4。")):
+            self.assertEqual(self.replay([text], thinking_ratio=ratio), ([], -0.5, True))
+        scorer = Mock()
+        self.assertEqual(self.replay(["仍在思考。"], 1, targets=(), reward_model=scorer), ([], -0.5, True))
+        scorer.get_score.assert_not_called()
+        self.assertEqual(self.replay([query + "</think>" + query, "</think>答案是 4。"], 1), ([True], 3.0, False))
+        self.assertEqual(self.replay(["</think>" + query, "答案是 4。"], 1), ([True], 0.0, True))
 
     def test_one_observation_can_cover_two_ground_truth_facts(self):
         result = agent.execute_tool("get_current_weather", {"location": "西安"}, {"get_current_weather"})

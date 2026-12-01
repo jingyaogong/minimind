@@ -23,6 +23,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from transformers import AutoTokenizer
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from dataset.lm_dataset import AgentRLDataset
+from scripts.tool_calls import tool_call_objects, visible_answer
 from trainer.trainer_utils import Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, SkipBatchSampler, init_model, LMForRewardModel, safe_math_eval, convert_unit, rep_penalty, resolve_dtype
 from trainer.rollout_engine import create_rollout_engine, compute_per_token_logps
 
@@ -67,12 +68,9 @@ CHECK_ARGS = {
 }
 
 # ======== 工具调用解析与执行 ========
-def parse_tool_calls(text):
+def parse_tool_calls(text, open_thinking=False):
     calls = []
-    for m in re.findall(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL):
-        try: call = json.loads(m.strip())
-        except: continue
-        if not isinstance(call, dict): continue
+    for call in tool_call_objects(text, open_thinking):
         args = call.get("arguments", {})
         if isinstance(args, str):
             try: args = json.loads(args)
@@ -125,8 +123,9 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
         response_mask.extend([int(t != tokenizer.eos_token_id) for t in new_ids])
         response_old_logps.extend(new_logps)
         final_context = context + new_text
-        calls = parse_tool_calls(new_text.split('</think>', 1)[-1])
+        calls = parse_tool_calls(new_text, open_thinking)
         if not calls:
+            unfinished = not bool(visible_answer(new_text, open_thinking))
             break
         unfinished = turn == max_turns - 1
         assistant_message = {"role": "assistant", "content": new_text}
@@ -222,21 +221,29 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
         tools = tools_batch[sample_idx]
         gt = gt_batch[sample_idx] if gt_batch is not None else []
         turn_outputs = turn_outputs_batch[idx] if turn_outputs_batch is not None else [response]
-        unfinished = unfinished_batch[idx] if unfinished_batch is not None else False
-        turn_answers = [turn.split('</think>', 1)[-1].strip() if '</think>' in turn else turn.strip() for turn in turn_outputs]
-        answer = turn_answers[-1] if turn_answers else response.strip()
+        unfinished = (unfinished_batch[idx] if unfinished_batch is not None
+                      else not visible_answer(turn_outputs[-1] if turn_outputs else response))
+        # An unfinished final turn has no answer. Its delivered tool receipts still count.
+        score_turns = turn_outputs[:-1] if unfinished else turn_outputs
+        turn_answers = [visible_answer(turn) for turn in score_turns]
+        answer = "" if unfinished else (turn_answers[-1] if turn_answers else visible_answer(response))
         valid_names = {t['function']['name'] for t in tools} if tools else set()
-        tool_calls = []
-        for turn_answer in turn_answers: tool_calls.extend(parse_tool_calls(turn_answer))  # 解析tool调用
+        if tool_outcomes_batch is None:  # Historical callers can supply just the generated turns.
+            calls = [call for turn in score_turns for call in parse_tool_calls(turn)]
+            call_count = len(calls)
+            valid_call_count = sum(1 for call in calls if call["name"] in valid_names and
+                                   call["name"] in CHECK_ARGS and CHECK_ARGS[call["name"]](call["arguments"]))
+        else:
+            outcomes = tool_outcomes_batch[idx]
+            call_count, valid_call_count = len(outcomes), sum(outcomes)
         reward -= 0.5 * sum(abs(turn.count('<tool_call>') - turn.count('</tool_call>')) for turn in turn_answers)  # 标签扣分
         # 开放式回答没有标准答案，使用格式和奖励模型评分。
-        if not tool_calls and not gt:
+        if not call_count and not gt and not unfinished:
             reward += 0.5 if 5 <= len(response.strip()) <= 800 else -0.5  # 长度分
             if '</think>' in response:
-                think, answer = response.split('</think>', 1)
+                think = response.split('</think>', 1)[0]
                 reward += 1.0 if 20 <= len(think.strip()) <= 300 else -0.5  # 思考长度分
                 reward += 0.25 if response.count('</think>') == 1 else -0.25  # 思考闭合分
-                answer = answer.strip()
             if reward_model is not None:
                 prompt = prompts[sample_idx]
                 pattern = r"<\|im_start\|>(system|user|assistant)\s+(.*?)<\|im_end\|>"
@@ -248,22 +255,11 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
             rewards[idx] = max(min(reward, 3.0), -3.0)  # 总分Clip
         # 有标准答案时，直接作答与调用工具的轨迹都核对最终回复。
         else:
-            if tool_outcomes_batch is None:  # 兼容仅提供模型文本的调用方
-                valid_call_count = 0
-                for tool_call in tool_calls:
-                    name, raw = tool_call["name"], tool_call["arguments"]
-                    check = CHECK_ARGS.get(name)
-                    valid_call_count += int(bool(name in valid_names and check and check(raw)))
-            else:
-                outcomes = tool_outcomes_batch[idx]
-                if len(outcomes) != len(tool_calls):
-                    raise ValueError("tool call and execution outcome counts differ")
-                valid_call_count = sum(outcomes)
             # 一次调用可以返回多个目标值（如天气的温度和状况），最终回复单独核对 gt。
             if gt and valid_call_count:
-                reward += 0.5 - 0.5 * (len(tool_calls) - valid_call_count)
+                reward += 0.5 - 0.5 * (call_count - valid_call_count)
             else:
-                reward -= 0.5 * len(tool_calls)
+                reward -= 0.5 * call_count
             
             final_text = "" if unfinished else (answer.split('</tool_call>')[-1] if '</tool_call>' in answer else answer)
             verified = validate_gt_in_text(final_text, gt) if gt else set()
