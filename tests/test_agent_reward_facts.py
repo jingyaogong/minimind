@@ -23,14 +23,16 @@ def score(calls, answer, targets):
 
 
 class AgentRewardFactsTest(unittest.TestCase):
-    def replay(self, outputs, thinking_ratio=0, targets=("4",), reward_model=None, tool_name="calculate_math"):
+    def replay(self, outputs, thinking_ratio=0, targets=("4",), reward_model=None,
+               tool_name="calculate_math", prompt="2+2?", model_inputs=None):
         tokenizer = AutoTokenizer.from_pretrained(str(Path(__file__).resolve().parents[1] / "model"))
         tool = next(t for t in agent.TOOLS if t["function"]["name"] == tool_name)
-        prompt = "2+2?" if tool_name == "calculate_math" else "现在几点？"
         prompts = [[{"role": "user", "content": prompt}]]
         turns = iter(outputs)
 
         def generate(**kwargs):
+            if model_inputs is not None:
+                model_inputs.append(tokenizer.decode(kwargs["prompt_ids"][0], skip_special_tokens=False))
             text = next(turns)
             ids = torch.tensor([tokenizer(text, add_special_tokens=False).input_ids + [tokenizer.eos_token_id]])
             return SimpleNamespace(completions=[text], completion_ids=ids, completion_mask=torch.ones_like(ids),
@@ -91,12 +93,33 @@ class AgentRewardFactsTest(unittest.TestCase):
                 self.assertEqual("error" not in cli_result, valid)
                 score = 3.0 if valid else 2.0
                 with patch.dict(agent.MOCK_RESULTS, {name: Mock(wraps=agent.MOCK_RESULTS[name])}):
-                    result = self.replay([markup, "UTC"], targets=("UTC",), tool_name=name)
+                    result = self.replay([markup, "UTC"], targets=("UTC",), tool_name=name, prompt="现在几点？")
                     self.assertEqual(result, ([valid], score, False))
                     self.assertEqual(agent.MOCK_RESULTS[name].call_count, int(valid))
                 text_only = agent.calculate_rewards(["现在几点？"], ["UTC"], [["UTC"]], offered, 1, device="cpu",
                                                     turn_outputs_batch=[[markup, "UTC"]])
                 self.assertEqual(text_only.item(), score)
+
+    def test_long_receipt_delivers_valid_json_to_the_next_turn(self):
+        limit = 2048
+        overhead = len(json.dumps({"translated_text": ""}))
+        for size in (limit, limit + 1):
+            with self.subTest(size=size):
+                text = "x" * (size - overhead)
+                query = call("translate_text", text=text, target_language="chinese")
+                inputs = []
+                receipts, reward, unfinished = self.replay([query, "完成"], targets=("完成",), tool_name="translate_text",
+                                                           prompt="翻译一段文字", model_inputs=inputs)
+                content = inputs[1].rsplit("<tool_response>", 1)[1].split("</tool_response>", 1)[0].strip()
+                delivered = json.loads(content)
+                self.assertLessEqual(len(content), limit)
+                self.assertFalse(unfinished)
+                if size == limit:
+                    self.assertEqual(delivered, {"translated_text": text})
+                    self.assertEqual((receipts, reward), ([True], 3.0))
+                else:
+                    self.assertIn(str(size), delivered["error"])
+                    self.assertEqual((receipts, reward), ([False], 2.0))
 
     def test_direct_answers_are_scored_against_the_available_targets(self):
         prompts = ["2+2?", "2+2?", "Report both values.", "2+2?"]

@@ -68,6 +68,9 @@ CHECK_ARGS = {
 }
 
 # ======== 工具调用解析与执行 ========
+MAX_TOOL_RESULT_CHARS = 2048
+
+
 def parse_tool_calls(text, open_thinking=False):
     calls = []
     for call in tool_call_objects(text, open_thinking):
@@ -133,9 +136,12 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
         messages.append(assistant_message)
         for call in calls:
             result = execute_tool(call["name"], call["arguments"], valid_names)
+            result_str = json.dumps(result, ensure_ascii=False)
+            if len(result_str) > MAX_TOOL_RESULT_CHARS:
+                result = {"error": f"工具回执共 {len(result_str)} 个字符，超过 {MAX_TOOL_RESULT_CHARS} 个字符。请缩小请求范围。"}
+                result_str = json.dumps(result, ensure_ascii=False)
             if tool_outcomes is not None:
                 tool_outcomes.append("error" not in result)
-            result_str = json.dumps(result, ensure_ascii=False)[:2048]  # 防止天文数字撑爆tokenizer
             messages.append({"role": "tool", "content": result_str})
 
         marker = f"<|agent_observation_{id(messages)}_{len(response_ids)}|>"
