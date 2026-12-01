@@ -142,6 +142,30 @@ class RetrievalGenerationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tokenizer = AutoTokenizer.from_pretrained(str(ROOT / "model"), local_files_only=True)
 
+    def test_native_lora_checkpoint_from_absolute_save_directory(self):
+        from eval_llm import init_model
+        from model.model_lora import apply_lora, save_lora
+        from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            model = MiniMindForCausalLM(MiniMindConfig(hidden_size=64, num_hidden_layers=1))
+            torch.save(model.state_dict(), folder / "base_64.pth")
+            apply_lora(model, rank=2)
+            with torch.no_grad():
+                for layer in model.modules():
+                    if hasattr(layer, "lora"):
+                        layer.lora.B.weight.fill_(0.5)
+            save_lora(model, folder / "adapter_64.pth")
+            args = SimpleNamespace(load_from=str(ROOT / "model"), save_dir=str(folder), weight="base",
+                                   hidden_size=64, num_hidden_layers=1, inference_rope_scaling=False, use_moe=0,
+                                   lora_weight="adapter", lora_rank=2, device="cpu")
+            restored, _ = init_model(args)
+            matrices = [layer.lora.B.weight for layer in restored.modules() if hasattr(layer, "lora")]
+            self.assertTrue(matrices)
+            for matrix in matrices:
+                torch.testing.assert_close(matrix, torch.full_like(matrix, 0.5))
+
     def test_hidden_thoughts_and_truncation_cannot_supply_an_answer(self):
         tok = self.tokenizer
         for thinking, continuation, expected in [(1, "2", ""), (1, "2</think>\n7", "7"),
