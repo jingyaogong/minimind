@@ -64,8 +64,8 @@ class DistillationPositionTests(unittest.TestCase):
         for name, param in reference.named_parameters():
             if param.grad is not None:
                 torch.testing.assert_close(captured[name], param.grad, atol=2e-6, rtol=2e-5, msg=lambda m: name+"\n"+m)
-        selected = int(supervised.any(dim=0).sum())
-        self.assertEqual(shapes, [(labels.shape[0], selected)] * (2 if with_teacher else 1))
+        head_calls = 1 + int(with_teacher and bool(supervised.any()))
+        self.assertEqual(shapes, [(int(supervised.sum()), student.config.hidden_size)] * head_calls)
         if teacher is not None:
             self.assertTrue(all(p.grad is None for p in teacher.parameters()))
 
@@ -76,12 +76,30 @@ class DistillationPositionTests(unittest.TestCase):
 
     def test_all_ignored_batch_is_finite_and_differentiable(self):
         self.check_batch(torch.full((2, 7), -100))
+        self.check_batch(torch.full((2, 7), -100), alpha=0.25, moe=True)
 
     def test_dense_positions_with_moe_and_unequal_vocabularies(self):
         self.check_batch(torch.tensor([[7, 2, 4, 3, 5], [1, 2, 8, 6, 7]]), alpha=0.25, moe=True)
 
     def test_ce_only_without_teacher_and_last_target(self):
         self.check_batch(torch.tensor([[-100, -100, -100, -100, 2]]), alpha=1, with_teacher=False)
+
+    def test_model_preserves_full_suffix_and_shared_column_logits(self):
+        model = make_model(32).eval()
+        ids = torch.tensor([[2, 4, 3, 8], [1, 3, 4, 2]])
+        with torch.no_grad():
+            full = model(ids).logits
+            torch.testing.assert_close(model(ids, logits_to_keep=2).logits, full[:, -2:])
+            columns = torch.tensor([1, 3])
+            torch.testing.assert_close(model(ids, logits_to_keep=columns).logits, full[:, columns])
+            positions = torch.tensor([5, 0, 5, 3])
+            flat = model(ids, logit_indices=positions).logits
+            torch.testing.assert_close(flat, full.flatten(0, 1)[positions])
+            self.assertEqual(model(ids, logit_indices=positions[:0]).logits.shape, (0, 32))
+            with self.assertRaisesRegex(ValueError, "logit_indices"):
+                model(ids, logit_indices=positions, labels=ids)
+            with self.assertRaisesRegex(ValueError, "logit_indices"):
+                model(ids, logit_indices=positions, logits_to_keep=columns)
 
 
 if __name__ == "__main__":

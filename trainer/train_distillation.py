@@ -48,10 +48,8 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
         # labels at time t+1 are predicted from hidden states at time t.
         rows, times = (labels[:, 1:] != -100).nonzero(as_tuple=True)
-        columns, offsets = times.unique(sorted=True, return_inverse=True)
+        positions = (rows * input_ids.size(1) + times).to(args.device)
         targets = labels[rows, times + 1].to(args.device)
-        active = (rows.to(args.device), offsets.to(args.device))
-        columns = columns.to(args.device)
         input_ids = input_ids.to(args.device)
         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
         for param_group in optimizer.param_groups:
@@ -59,16 +57,10 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
 
         # 前向传播（学生模型）
         with autocast_ctx:
-            res = model(input_ids, logits_to_keep=columns)
-            student_logits = res.logits[active]
+            res = model(input_ids, logit_indices=positions)
+            student_logits = res.logits
             aux_loss = res.aux_loss
             del res
-
-        # 教师模型前向传播（只在eval & no_grad）
-        if teacher_model is not None:
-            with torch.no_grad():
-                teacher_logits = teacher_model(input_ids, logits_to_keep=columns).logits[active]
-                teacher_logits = teacher_logits[:, :student_logits.size(-1)]
 
         # ========== 计算损失 ==========
         # 1) Ground-Truth CE Loss
@@ -78,15 +70,14 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
         else: ce_loss = ce_loss_raw
 
         # 2) Distillation Loss
-        if teacher_model is not None:
-            distill_loss = distillation_loss(
-                student_logits,
-                teacher_logits,
-                temperature=temperature
-            )
+        if teacher_model is not None and targets.numel():
+            with torch.no_grad():
+                teacher_logits = teacher_model(input_ids, logit_indices=positions).logits
+                teacher_logits = teacher_logits[:, :student_logits.size(-1)]
+            distill_loss = distillation_loss(student_logits, teacher_logits, temperature=temperature)
             del teacher_logits
         else:
-            distill_loss = torch.tensor(0.0, device=args.device)
+            distill_loss = student_logits.sum() * 0.0 if teacher_model is not None else student_logits.new_zeros(())
 
         # 3) 总损失 = alpha * CE + (1-alpha) * Distill
         loss = (alpha * ce_loss + (1 - alpha) * distill_loss) / args.accumulation_steps
