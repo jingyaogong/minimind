@@ -254,7 +254,11 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         loss = None
         if labels is not None:
             x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()
-            loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
+            targets = y.view(-1)
+            token_loss = F.cross_entropy(x.view(-1, x.size(-1)), targets, ignore_index=-100, reduction='none')
+            # 长前缀可能截掉全部监督 token，此时返回可反向传播的零。
+            sum_dtype = torch.float32 if token_loss.dtype in (torch.float16, torch.bfloat16) else token_loss.dtype
+            loss = (token_loss.sum(dtype=sum_dtype) / targets.ne(-100).sum().clamp_min(1)).to(token_loss.dtype)
         return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
     
     # https://github.com/jingyaogong/minimind/discussions/611
