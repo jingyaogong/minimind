@@ -11,6 +11,7 @@ import streamlit as st
 from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from scripts.tool_calls import parse_tool_calls, tool_arguments
 from trainer.trainer_utils import safe_math_eval, convert_unit
 
 st.set_page_config(page_title="MiniMind", initial_sidebar_state="collapsed")
@@ -119,15 +120,18 @@ TOOLS = [
     {"type": "function", "function": {"name": "translate_text", "description": "翻译文本", "parameters": {"type": "object", "properties": {"text": {"type": "string"}, "target_lang": {"type": "string"}}, "required": ["text", "target_lang"]}}},
 ]
 
+TOOL_MAP = {tool["function"]["name"]: tool for tool in TOOLS}
+
 TOOL_SHORT_NAMES = {
     'calculate_math': '数学', 'get_current_time': '时间', 'random_number': '随机',
     'text_length': '字数', 'unit_converter': '单位', 'get_current_weather': '天气',
     'get_exchange_rate': '汇率', 'translate_text': '翻译'
 }
 
-def execute_tool(tool_name, args):
+def execute_tool(tool_name, args, valid_names=None):
     import datetime
     try:
+        args = tool_arguments(tool_name, args, TOOL_MAP, valid_names)
         if tool_name == 'calculate_math':
             return {"result": safe_math_eval(args.get('expression', '0'))}
         elif tool_name == 'get_current_time':
@@ -146,7 +150,7 @@ def execute_tool(tool_name, args):
             return {"result": f"1 {args.get('from_currency', 'USD')} = 7.2 {args.get('to_currency', 'CNY')}"}
         elif tool_name == 'translate_text':
             return {"result": f"[翻译结果]: hello world"}
-        return {"result": "Unknown tool"}
+        return {"error": f"工具未实现: {tool_name}"}
     except Exception as e:
         return {"error": str(e)}
 
@@ -354,6 +358,7 @@ def main():
         setup_seed(random_seed)
 
         tools = [t for t in TOOLS if t['function']['name'] in st.session_state.get('selected_tools', [])] or None
+        valid_names = {t["function"]["name"] for t in tools or []}
         sys_prompt = [] if tools else [{"role": "system", "content": "你是MiniMind，一个乐于助人、知识渊博的AI助手。请用完整且友好的方式回答用户问题。"}]
         st.session_state.chat_messages = sys_prompt + st.session_state.chat_messages[-(st.session_state.history_chat_num + 1):]
         template_kwargs = {"tokenize": False, "add_generation_prompt": True}
@@ -388,19 +393,16 @@ def main():
 
         full_answer = answer
         for _ in range(16):
-            tool_calls = re.findall(r'<tool_call>(.*?)</tool_call>', answer, re.DOTALL)
+            tool_calls = parse_tool_calls(answer, open_thinking=template_kwargs.get("open_thinking", False))
             if not tool_calls:
                 break
             st.session_state.chat_messages.append({"role": "assistant", "content": answer})
             tool_results = []
-            for tc_str in tool_calls:
-                try:
-                    tc = json.loads(tc_str.strip())
-                    result = execute_tool(tc.get('name', ''), tc.get('arguments', {}))
-                    st.session_state.chat_messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)})
-                    tool_results.append(f'<div style="background: rgba(90, 130, 110, 0.20); border: 1px solid rgba(150, 200, 170, 0.30); padding: 10px 12px; border-radius: 12px; margin: 6px 0;"><div style="font-size:12px;opacity:.75;display:block;margin:0 0 6px 0;line-height:1;">ToolCalled</div><div><b>{tc.get("name", "")}</b>: {json.dumps(result, ensure_ascii=False)}</div></div>')
-                except:
-                    pass
+            for tc in tool_calls:
+                result = execute_tool(tc["name"], tc["arguments"], valid_names)
+                st.session_state.chat_messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)})
+                status = "Tool Error" if "error" in result else "ToolCalled"
+                tool_results.append(f'<div style="background: rgba(90, 130, 110, 0.20); border: 1px solid rgba(150, 200, 170, 0.30); padding: 10px 12px; border-radius: 12px; margin: 6px 0;"><div style="font-size:12px;opacity:.75;display:block;margin:0 0 6px 0;line-height:1;">{status}</div><div><b>{tc["name"]}</b>: {json.dumps(result, ensure_ascii=False)}</div></div>')
             full_answer += "\n" + "\n".join(tool_results) + "\n"
             placeholder.markdown(process_assistant_content(full_answer, is_streaming=True), unsafe_allow_html=True)
             new_prompt = tokenizer.apply_chat_template(st.session_state.chat_messages, **template_kwargs)

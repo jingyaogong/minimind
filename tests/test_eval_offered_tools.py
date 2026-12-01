@@ -2,6 +2,7 @@ import json
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -56,6 +57,62 @@ class OfferedToolsTest(unittest.TestCase):
 
     def test_standalone_dispatch_without_a_case_remains_available(self):
         self.assertEqual(evaluation.execute_tool("calculate_math", {"expression": "6*7"}), {"result": "42"})
+
+    def test_local_and_api_text_fallback_only_return_visible_named_calls(self):
+        hidden = '<tool_call>{"name":"get_current_weather","arguments":{"location":"西安"}}</tool_call>'
+        bad_shapes = '<tool_call>[]</tool_call><tool_call>null</tool_call><tool_call>{"arguments":{}}</tool_call>'
+        args = json.dumps({"expression": "6*7"})
+        visible = "<tool_call>" + json.dumps({"name": "calculate_math", "arguments": args}) + "</tool_call>"
+        for thought in ("<think>" + hidden + "</think>", hidden + "</think>"):
+            text = thought + bad_shapes + visible
+            calls = evaluation.parse_tool_calls(text)
+            self.assertEqual([call["name"] for call in calls], ["calculate_math"])
+            self.assertEqual(evaluation.execute_tool(calls[0]), {"result": "42"})
+            wire = evaluation.parse_tool_call_from_text(text)
+            self.assertEqual(json.loads(wire[0]["function"]["arguments"]), {"expression": "6*7"})
+            self.assertEqual(len(wire), 1)
+        self.assertEqual(evaluation.parse_tool_calls("<think>" + hidden), [])
+        self.assertEqual(evaluation.parse_tool_calls(hidden, open_thinking=True), [])
+        self.assertEqual(evaluation.parse_tool_calls(hidden + "</think>" + visible, open_thinking=True)[0]["name"],
+                         "calculate_math")
+
+    def test_invalid_arguments_never_turn_into_a_successful_default(self):
+        from scripts import web_demo
+
+        for dispatch in (evaluation.execute_tool, web_demo.execute_tool):
+            for args in ("{", "null", [], {}, {"expression": None}):
+                with self.subTest(dispatch=dispatch.__module__, args=args):
+                    self.assertIn("error", dispatch("calculate_math", args))
+            self.assertNotIn("error", dispatch("get_current_time", {}))
+
+    def test_web_chat_executes_only_the_checked_tools_and_visible_calls(self):
+        from streamlit.testing.v1 import AppTest
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        root = Path(__file__).resolve().parents[1]
+        tokenizer = AutoTokenizer.from_pretrained(str(root / "model"))
+        thought = '<think><tool_call>{"name":"calculate_math","arguments":{"expression":"2+2"}}</tool_call></think>'
+        weather = '<tool_call>{"name":"get_current_weather","arguments":{"city":"西安"}}</tool_call>'
+        math_call = '<tool_call>{"name":"calculate_math","arguments":{"expression":"6*7"}}</tool_call>'
+        replies = iter([thought + weather + math_call, "答案是42。"])
+        model = Mock()
+        model.half.return_value = model.eval.return_value = model.to.return_value = model
+
+        def generate(streamer, **kwargs):
+            streamer.on_finalized_text(next(replies, "结束。"), stream_end=True)
+
+        model.generate.side_effect = generate
+        with patch.object(AutoModelForCausalLM, "from_pretrained", return_value=model), \
+                patch.object(AutoTokenizer, "from_pretrained", return_value=tokenizer):
+            app = AppTest.from_file(str(root / "scripts" / "web_demo.py")).run()
+            app.checkbox(key="tool_calculate_math").check()
+            app.chat_input[0].set_value("请计算 6*7").run(timeout=15)
+        self.assertFalse(list(app.exception))
+        self.assertEqual(app.session_state["selected_tools"], ["calculate_math"])
+        receipts = [json.loads(m["content"]) for m in app.session_state["chat_messages"] if m["role"] == "tool"]
+        self.assertEqual(len(receipts), 2)
+        self.assertIn("未提供", receipts[0]["error"])
+        self.assertEqual(receipts[1], {"result": 42})
 
 
 if __name__ == "__main__":

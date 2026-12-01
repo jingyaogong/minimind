@@ -1,7 +1,6 @@
 import os
 import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-import re
 import json
 import time
 import random
@@ -11,6 +10,7 @@ import torch
 from datetime import datetime
 from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from openai import OpenAI
+from scripts.tool_calls import parse_tool_calls, tool_arguments
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from trainer.trainer_utils import setup_seed, get_model_params, safe_math_eval, convert_unit
 warnings.filterwarnings('ignore')
@@ -68,49 +68,27 @@ def init_model(args):
     return model.eval().to(args.device), tokenizer
 
 
-def parse_tool_calls(text):
-    matches = re.findall(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL)
-    calls = []
-    for m in matches:
-        try:
-            calls.append(json.loads(m.strip()))
-        except Exception:
-            pass
-    return calls
-
-
 def parse_tool_call_from_text(content):
-    pattern = r'<tool_call>\s*(\{.*?\})\s*</tool_call>'
-    matches = re.findall(pattern, content, re.DOTALL)
-    if not matches:
-        return None
     tool_calls = []
-    for i, match in enumerate(matches):
-        try:
-            data = json.loads(match)
-            tool_calls.append({
-                "id": f"call_{i}",
-                "function": {"name": data.get("name", ""), "arguments": json.dumps(data.get("arguments", {}), ensure_ascii=False)}
-            })
-        except Exception:
-            pass
-    return tool_calls if tool_calls else None
+    for i, call in enumerate(parse_tool_calls(content)):
+        args = call["arguments"]
+        tool_calls.append({"id": f"call_{i}", "function": {
+            "name": call["name"], "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
+        }})
+    return tool_calls or None
 
 
 def execute_tool(call, arguments=None, valid_names=None):
     name = call.get("name", "") if isinstance(call, dict) else call
+    raw_args = call.get("arguments", {}) if isinstance(call, dict) else arguments
+    if not isinstance(call, dict) and arguments is None:
+        raw_args = {}
     try:
-        raw_args = call.get("arguments", {}) if isinstance(call, dict) else arguments
-        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-    except Exception:
-        args = {}
-    fn = MOCK_RESULTS.get(name)
-    if not fn:
-        return {"error": f"未知工具: {name}"}
-    if valid_names is not None and name not in valid_names:
-        return {"error": f"当前样本未提供工具: {name}"}
+        args = tool_arguments(name, raw_args, TOOL_MAP, valid_names)
+    except ValueError as error:
+        return {"error": str(error)}
     try:
-        return fn(args)
+        return MOCK_RESULTS[name](args)
     except Exception as e:
         return {"error": f"工具执行失败: {str(e)[:80]}"}
 
