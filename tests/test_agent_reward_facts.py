@@ -23,10 +23,11 @@ def score(calls, answer, targets):
 
 
 class AgentRewardFactsTest(unittest.TestCase):
-    def replay(self, outputs, thinking_ratio=0, targets=("4",), reward_model=None):
+    def replay(self, outputs, thinking_ratio=0, targets=("4",), reward_model=None, tool_name="calculate_math"):
         tokenizer = AutoTokenizer.from_pretrained(str(Path(__file__).resolve().parents[1] / "model"))
-        math_tool = next(t for t in agent.TOOLS if t["function"]["name"] == "calculate_math")
-        prompts = [[{"role": "user", "content": "2+2?"}]]
+        tool = next(t for t in agent.TOOLS if t["function"]["name"] == tool_name)
+        prompt = "2+2?" if tool_name == "calculate_math" else "现在几点？"
+        prompts = [[{"role": "user", "content": prompt}]]
         turns = iter(outputs)
 
         def generate(**kwargs):
@@ -37,9 +38,9 @@ class AgentRewardFactsTest(unittest.TestCase):
 
         receipts = []
         with patch.object(agent, "execute_tool", wraps=agent.execute_tool) as dispatch:
-            batch = agent.rollout_batch(SimpleNamespace(rollout=generate), tokenizer, prompts, [[math_tool]], 1,
+            batch = agent.rollout_batch(SimpleNamespace(rollout=generate), tokenizer, prompts, [[tool]], 1,
                                         thinking_ratio=thinking_ratio, device="cpu", tool_outcomes_batch=receipts)
-            value = agent.calculate_rewards(["2+2?"], batch[0], [targets], [[math_tool]], 1, reward_model, device="cpu",
+            value = agent.calculate_rewards([prompt], batch[0], [targets], [[tool]], 1, reward_model, device="cpu",
                                             turn_outputs_batch=batch[6], unfinished_batch=batch[7],
                                             tool_outcomes_batch=receipts).item()
             self.assertEqual(dispatch.call_count, len(receipts[0]))
@@ -75,6 +76,27 @@ class AgentRewardFactsTest(unittest.TestCase):
         answer = "西安16°C，大风。"
         self.assertEqual(score([query], answer, targets), 3.0)
         self.assertLessEqual(score([query, query], answer, targets), score([query], answer, targets))
+
+    def test_optional_tool_keeps_malformed_arguments_distinct_from_an_empty_object(self):
+        from scripts import eval_toolcall
+
+        name = "get_current_time"
+        offered = [[next(t for t in agent.TOOLS if t["function"]["name"] == name)]]
+        for fields, valid in (({}, True), ({"arguments": {}}, True), ({"arguments": '{"timezone":"UTC"}'}, True),
+                              ({"arguments": None}, False), ({"arguments": []}, False), ({"arguments": "{"}, False),
+                              ({"arguments": "null"}, False), ({"arguments": "7"}, False)):
+            with self.subTest(fields=fields):
+                markup = "<tool_call>" + json.dumps({"name": name, **fields}) + "</tool_call>"
+                cli_result = eval_toolcall.execute_tool(eval_toolcall.parse_tool_calls(markup)[0], valid_names={name})
+                self.assertEqual("error" not in cli_result, valid)
+                score = 3.0 if valid else 2.0
+                with patch.dict(agent.MOCK_RESULTS, {name: Mock(wraps=agent.MOCK_RESULTS[name])}):
+                    result = self.replay([markup, "UTC"], targets=("UTC",), tool_name=name)
+                    self.assertEqual(result, ([valid], score, False))
+                    self.assertEqual(agent.MOCK_RESULTS[name].call_count, int(valid))
+                text_only = agent.calculate_rewards(["现在几点？"], ["UTC"], [["UTC"]], offered, 1, device="cpu",
+                                                    turn_outputs_batch=[[markup, "UTC"]])
+                self.assertEqual(text_only.item(), score)
 
     def test_direct_answers_are_scored_against_the_available_targets(self):
         prompts = ["2+2?", "2+2?", "Report both values.", "2+2?"]

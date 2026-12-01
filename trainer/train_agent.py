@@ -23,7 +23,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from transformers import AutoTokenizer
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from dataset.lm_dataset import AgentRLDataset
-from scripts.tool_calls import tool_call_objects, visible_answer
+from scripts.tool_calls import decode_arguments, tool_call_objects, visible_answer
 from trainer.trainer_utils import Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, SkipBatchSampler, init_model, LMForRewardModel, safe_math_eval, convert_unit, rep_penalty, resolve_dtype
 from trainer.rollout_engine import create_rollout_engine, compute_per_token_logps
 
@@ -71,11 +71,12 @@ CHECK_ARGS = {
 def parse_tool_calls(text, open_thinking=False):
     calls = []
     for call in tool_call_objects(text, open_thinking):
-        args = call.get("arguments", {})
-        if isinstance(args, str):
-            try: args = json.loads(args)
-            except (ValueError, RecursionError): args = {}
-        call["name"], call["arguments"] = str(call.get("name", "")), args if isinstance(args, dict) else {}
+        call["name"] = str(call.get("name", ""))
+        try:
+            call["arguments"] = decode_arguments(call["name"], call.get("arguments", {}))
+        except ValueError:
+            # None distinguishes malformed arguments from a valid empty object.
+            call["arguments"] = None
         calls.append(call)
     return calls
 
@@ -83,7 +84,7 @@ def execute_tool(name, args, valid_names=None):
     fn = MOCK_RESULTS.get(name)
     if not fn: return {"error": f"未知工具: {name}"}
     if valid_names is not None and name not in valid_names: return {"error": f"当前样本未提供工具: {name}"}
-    if not CHECK_ARGS[name](args): return {"error": f"工具参数无效: {name}"}
+    if not isinstance(args, dict) or not CHECK_ARGS[name](args): return {"error": f"工具参数无效: {name}"}
     try:
         return fn(args)
     except Exception as e:
@@ -231,7 +232,7 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
         if tool_outcomes_batch is None:  # Historical callers can supply just the generated turns.
             calls = [call for turn in score_turns for call in parse_tool_calls(turn)]
             call_count = len(calls)
-            valid_call_count = sum(1 for call in calls if call["name"] in valid_names and
+            valid_call_count = sum(1 for call in calls if isinstance(call["arguments"], dict) and call["name"] in valid_names and
                                    call["name"] in CHECK_ARGS and CHECK_ARGS[call["name"]](call["arguments"]))
         else:
             outcomes = tool_outcomes_batch[idx]

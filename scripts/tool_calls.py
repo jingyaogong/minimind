@@ -45,17 +45,22 @@ def parse_tool_calls(text, open_thinking=False):
             if isinstance(call.get("name"), str) and call["name"].strip()]
 
 
-def tool_arguments(name, raw, schemas, valid_names=None):
-    if not isinstance(name, str) or name not in schemas:
-        raise ValueError(f"未知工具: {name}")
-    if valid_names is not None and name not in valid_names:
-        raise ValueError(f"当前样本未提供工具: {name}")
+def decode_arguments(name, raw):
     try:
         args = json.loads(raw) if isinstance(raw, str) else raw
     except (ValueError, RecursionError) as error:
         raise ValueError(f"工具参数不是有效的 JSON 对象: {name}") from error
     if not isinstance(args, dict):
         raise ValueError(f"工具参数必须是 JSON 对象: {name}")
+    return args
+
+
+def tool_arguments(name, raw, schemas, valid_names=None):
+    if not isinstance(name, str) or name not in schemas:
+        raise ValueError(f"未知工具: {name}")
+    if valid_names is not None and name not in valid_names:
+        raise ValueError(f"当前样本未提供工具: {name}")
+    args = decode_arguments(name, raw)
     required = schemas[name]["function"]["parameters"].get("required", [])
     missing = [key for key in required if args.get(key) is None]
     if missing:
