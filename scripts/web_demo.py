@@ -11,7 +11,7 @@ import streamlit as st
 from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from trainer.trainer_utils import safe_math_eval
+from trainer.trainer_utils import safe_math_eval, convert_unit
 
 st.set_page_config(page_title="MiniMind", initial_sidebar_state="collapsed")
 
@@ -138,7 +138,8 @@ def execute_tool(tool_name, args):
         elif tool_name == 'text_length':
             return {"result": len(args.get('text', ''))}
         elif tool_name == 'unit_converter':
-            return {"result": f"{args.get('value', 0)} {args.get('from_unit', '')} = ? {args.get('to_unit', '')}"}
+            value = convert_unit(args['value'], args['from_unit'], args['to_unit'])
+            return {"result": f"{args['value']} {args['from_unit']} = {round(value, 4)} {args['to_unit']}"}
         elif tool_name == 'get_current_weather':
             return {"result": f"{args.get('city', 'Unknown')}: 晴, 7~10°C"}
         elif tool_name == 'get_exchange_rate':

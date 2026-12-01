@@ -12,7 +12,7 @@ from datetime import datetime
 from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from openai import OpenAI
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
-from trainer.trainer_utils import setup_seed, get_model_params, safe_math_eval
+from trainer.trainer_utils import setup_seed, get_model_params, safe_math_eval, convert_unit
 warnings.filterwarnings('ignore')
 
 TOOLS = [
@@ -31,7 +31,7 @@ MOCK_RESULTS = {
     "get_current_time": lambda args: {"datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "timezone": args.get("timezone", "Asia/Shanghai")},
     "random_number": lambda args: {"result": random.randint(int(args.get("min", 0)), int(args.get("max", 100)))},
     "text_length": lambda args: {"characters": len(args.get("text", "")), "words": len(args.get("text", "").split())},
-    "unit_converter": lambda args: {"result": round(float(args.get("value", 0)) * 0.621371, 2), "from": f"{args.get('value', 0)} {args.get('from_unit', '')}", "to": args.get("to_unit", "")},
+    "unit_converter": lambda args: {"result": round(convert_unit(args["value"], args["from_unit"], args["to_unit"]), 2), "from": f"{args['value']} {args['from_unit']}", "to": args["to_unit"]},
     "get_current_weather": lambda args: {"city": args.get("location"), "temperature": "22°C", "humidity": "65%", "condition": "晴"},
     "get_exchange_rate": lambda args: {"from": args.get("from_currency", ""), "to": args.get("to_currency", ""), "rate": 7.15},
     "translate_text": lambda args: {"translated": "hello world"},
@@ -97,7 +97,7 @@ def parse_tool_call_from_text(content):
     return tool_calls if tool_calls else None
 
 
-def execute_tool(call, arguments=None):
+def execute_tool(call, arguments=None, valid_names=None):
     name = call.get("name", "") if isinstance(call, dict) else call
     try:
         raw_args = call.get("arguments", {}) if isinstance(call, dict) else arguments
@@ -107,6 +107,8 @@ def execute_tool(call, arguments=None):
     fn = MOCK_RESULTS.get(name)
     if not fn:
         return {"error": f"未知工具: {name}"}
+    if valid_names is not None and name not in valid_names:
+        return {"error": f"当前样本未提供工具: {name}"}
     try:
         return fn(args)
     except Exception as e:
@@ -176,6 +178,7 @@ def chat_api(client, messages, tools, args, stream=True):
 
 
 def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
+    valid_names = {tool["function"]["name"] for tool in tools or []}
     messages = [{"role": "user", "content": prompt}]
     while True:
         if args.backend == 'local':
@@ -195,8 +198,9 @@ def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
             name = tc["name"]
             arguments = tc["arguments"]
             print(f'📞 [Tool Calling]: {name} | args={arguments}')
-            result = execute_tool(tc if args.backend == 'local' else name, arguments)
-            print(f'✅ [Tool Called]: {json.dumps(result, ensure_ascii=False)}')
+            result = execute_tool(tc if args.backend == 'local' else name, arguments, valid_names=valid_names)
+            status = '❌ [Tool Error]' if 'error' in result else '✅ [Tool Called]'
+            print(f'{status}: {json.dumps(result, ensure_ascii=False)}')
             messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)} if args.backend == 'local' else {"role": "tool", "content": json.dumps(result, ensure_ascii=False), "tool_call_id": tc["id"]})
 
 

@@ -205,6 +205,28 @@ class LMForRewardModel:
         return max(min(score, 3.0), -3.0)
 
 
+# ======== 工具调用中的单位换算 ========
+_UNIT_FACTORS = {
+    ('km', 'miles'): 0.621371, ('miles', 'km'): 1.60934,
+    ('kg', 'pounds'): 2.20462, ('pounds', 'kg'): 0.453592,
+    ('meters', 'feet'): 3.28084, ('feet', 'meters'): 0.3048,
+}
+
+
+def convert_unit(value, from_unit, to_unit):
+    value = float(value)
+    source, target = from_unit.strip().lower(), to_unit.strip().lower()
+    if source == 'celsius' and target == 'fahrenheit':
+        return value * 9 / 5 + 32
+    if source == 'fahrenheit' and target == 'celsius':
+        return (value - 32) * 5 / 9
+    if source == target and source:
+        return value
+    if (source, target) not in _UNIT_FACTORS:
+        raise ValueError(f'不支持的单位换算: {source} -> {target}')
+    return value * _UNIT_FACTORS[source, target]
+
+
 # ======== 数学表达式安全求值 ========
 def safe_math_eval(expression):
     """对模型生成的数学表达式求值：支持 + - * / // % **、math 白名单函数与 pi/e/tau 常量。"""
