@@ -108,8 +108,9 @@ class AgentRewardFactsTest(unittest.TestCase):
                 text = "x" * (size - overhead)
                 query = call("translate_text", text=text, target_language="chinese")
                 inputs = []
-                receipts, reward, unfinished = self.replay([query, "完成"], targets=("完成",), tool_name="translate_text",
-                                                           prompt="翻译一段文字", model_inputs=inputs)
+                with patch.dict(agent.MOCK_RESULTS, {"translate_text": lambda args: {"translated_text": args["text"]}}):
+                    receipts, reward, unfinished = self.replay([query, "完成"], targets=("完成",), tool_name="translate_text",
+                                                               prompt="翻译一段文字", model_inputs=inputs)
                 content = inputs[1].rsplit("<tool_response>", 1)[1].split("</tool_response>", 1)[0].strip()
                 delivered = json.loads(content)
                 self.assertLessEqual(len(content), limit)

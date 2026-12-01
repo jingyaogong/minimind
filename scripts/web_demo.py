@@ -12,6 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStream
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from scripts.tool_calls import parse_tool_calls, tool_arguments
+from scripts.tool_fixtures import sample_exchange, sample_translation, sample_weather
 from trainer.trainer_utils import safe_math_eval, convert_unit
 
 st.set_page_config(page_title="MiniMind", initial_sidebar_state="collapsed")
@@ -145,11 +146,13 @@ def execute_tool(tool_name, args, valid_names=None):
             value = convert_unit(args['value'], args['from_unit'], args['to_unit'])
             return {"result": f"{args['value']} {args['from_unit']} = {round(value, 4)} {args['to_unit']}"}
         elif tool_name == 'get_current_weather':
-            return {"result": f"{args.get('city', 'Unknown')}: 晴, 7~10°C"}
+            weather = sample_weather(args["city"])
+            return {"result": f"{weather['city']}: {weather['condition']}, {weather['temperature']}"}
         elif tool_name == 'get_exchange_rate':
-            return {"result": f"1 {args.get('from_currency', 'USD')} = 7.2 {args.get('to_currency', 'CNY')}"}
+            quote = sample_exchange(args["from_currency"], args["to_currency"])
+            return {"result": f"1 {quote['from']} = {quote['rate']} {quote['to']}"}
         elif tool_name == 'translate_text':
-            return {"result": f"[翻译结果]: hello world"}
+            return {"result": f"[翻译结果]: {sample_translation(args['text'], args['target_lang'])}"}
         return {"error": f"工具未实现: {tool_name}"}
     except Exception as e:
         return {"error": str(e)}

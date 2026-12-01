@@ -14,6 +14,7 @@ from pathlib import Path
 from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from openai import OpenAI
 from scripts.tool_calls import parse_tool_calls, tool_arguments
+from scripts.tool_fixtures import sample_exchange, sample_translation, sample_weather
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from trainer.trainer_utils import setup_seed, get_model_params, safe_math_eval, convert_unit
 warnings.filterwarnings('ignore')
@@ -29,15 +30,26 @@ TOOLS = [
     {"type": "function", "function": {"name": "translate_text", "description": "将文本翻译成目标语言", "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "要翻译的文本"}, "target_language": {"type": "string", "description": "目标语言，如english、chinese、japanese、french"}}, "required": ["text", "target_language"]}}},
 ]
 
+def weather_result(args):
+    result = sample_weather(args["location"])
+    unit = args.get("unit", "celsius")
+    if unit == "fahrenheit":
+        value = convert_unit(result["temperature"][:-2], "celsius", "fahrenheit")
+        result["temperature"] = f"{value:g}°F"
+    elif unit != "celsius":
+        raise ValueError(f"不支持的天气温度单位: {unit}")
+    return result
+
+
 MOCK_RESULTS = {
     "calculate_math": lambda args: {"result": str(safe_math_eval(args.get("expression", "0")))},
     "get_current_time": lambda args: {"datetime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "timezone": args.get("timezone", "Asia/Shanghai")},
     "random_number": lambda args: {"result": random.randint(int(args.get("min", 0)), int(args.get("max", 100)))},
     "text_length": lambda args: {"characters": len(args.get("text", "")), "words": len(args.get("text", "").split())},
     "unit_converter": lambda args: {"result": round(convert_unit(args["value"], args["from_unit"], args["to_unit"]), 2), "from": f"{args['value']} {args['from_unit']}", "to": args["to_unit"]},
-    "get_current_weather": lambda args: {"city": args.get("location"), "temperature": "22°C", "humidity": "65%", "condition": "晴"},
-    "get_exchange_rate": lambda args: {"from": args.get("from_currency", ""), "to": args.get("to_currency", ""), "rate": 7.15},
-    "translate_text": lambda args: {"translated": "hello world"},
+    "get_current_weather": weather_result,
+    "get_exchange_rate": lambda args: sample_exchange(args["from_currency"], args["to_currency"]),
+    "translate_text": lambda args: {"translated": sample_translation(args["text"], args["target_language"])},
 }
 
 TOOL_MAP = {t["function"]["name"]: t for t in TOOLS}
