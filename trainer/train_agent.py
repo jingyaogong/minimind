@@ -185,10 +185,23 @@ def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_ge
     return all_completions, all_contexts, all_prompt_ids, all_response_ids, all_response_masks, all_response_old_logps, all_turn_outputs, all_unfinished
 
 # ======== Reward 计算 ========
+_NUMBER = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+
+
 def validate_gt_in_text(text, gt_list):
-    text, text_num = str(text), str(text).replace(',', '')
-    nums = [float(x) for x in re.findall(r'(?<![A-Za-z0-9_.])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)', text_num)]
-    return {g for g in gt_list if (s := str(g).strip()) and (any(abs(float(s.replace(',', '')) - n) < 1e-6 for n in nums) if re.fullmatch(r'[-+]?\d+(?:\.\d+)?', s.replace(',', '')) else s.lower() in text.lower())}
+    text = str(text)
+    tokens = re.findall(rf'(?<![A-Za-z0-9_.]){_NUMBER}(?![A-Za-z0-9_]|\.\d)', text)
+    numbers = [float(token.replace(',', '')) for token in tokens]
+    found = set()
+    for target in gt_list:
+        value = str(target).strip()
+        if re.fullmatch(_NUMBER, value):
+            expected = float(value.replace(',', ''))
+            if any(abs(expected - number) < 1e-6 for number in numbers):
+                found.add(target)
+        elif value and value.lower() in text.lower():
+            found.add(target)
+    return found
 
 def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, reward_model=None, device="cuda", turn_outputs_batch=None, unfinished_batch=None, tool_outcomes_batch=None):
     rewards = torch.zeros(len(completions), device=device)
@@ -196,6 +209,7 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
         reward, answer = 0.0, response
         sample_idx = idx // num_gen
         tools = tools_batch[sample_idx]
+        gt = gt_batch[sample_idx]
         turn_outputs = turn_outputs_batch[idx] if turn_outputs_batch is not None else [response]
         unfinished = unfinished_batch[idx] if unfinished_batch is not None else False
         turn_answers = [turn.split('</think>', 1)[-1].strip() if '</think>' in turn else turn.strip() for turn in turn_outputs]
@@ -204,8 +218,8 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
         tool_calls = []
         for turn_answer in turn_answers: tool_calls.extend(parse_tool_calls(turn_answer))  # 解析tool调用
         reward -= 0.5 * sum(abs(turn.count('<tool_call>') - turn.count('</tool_call>')) for turn in turn_answers)  # 标签扣分
-        # -------- 无工具调用：格式+reward奖励 --------
-        if not tool_calls:
+        # 开放式回答没有标准答案，使用格式和奖励模型评分。
+        if not tool_calls and not gt:
             reward += 0.5 if 5 <= len(response.strip()) <= 800 else -0.5  # 长度分
             if '</think>' in response:
                 think, answer = response.split('</think>', 1)
@@ -221,9 +235,8 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
                 reward += score  # RM分
             reward -= rep_penalty(answer)
             rewards[idx] = max(min(reward, 3.0), -3.0)  # 总分Clip
-        # -------- 有工具调用：执行结果奖励 --------
+        # 有标准答案时，直接作答与调用工具的轨迹都核对最终回复。
         else:
-            gt = gt_batch[sample_idx]
             if tool_outcomes_batch is None:  # 兼容仅提供模型文本的调用方
                 valid_call_count = 0
                 for tool_call in tool_calls:

@@ -64,6 +64,26 @@ class AgentRewardFactsTest(unittest.TestCase):
         self.assertEqual(score([query], answer, targets), 3.0)
         self.assertLessEqual(score([query, query], answer, targets), score([query], answer, targets))
 
+    def test_direct_answers_are_scored_against_the_available_targets(self):
+        prompts = ["2+2?", "2+2?", "Report both values.", "2+2?"]
+        answers = ["答案是 12。", "答案是 4。", "第一个值是 4。", "<think>答案是 4。</think>答案是 12。"]
+        targets = [["4"], ["4"], ["4", "7"], ["4"]]
+        tools = [[next(t for t in agent.TOOLS if t["function"]["name"] == "calculate_math")]] * len(prompts)
+        rewards = agent.calculate_rewards(prompts, answers, targets, tools, 1, device="cpu",
+                                          tool_outcomes_batch=[[] for _ in prompts])
+        self.assertEqual(rewards.tolist(), [0.0, 2.5, 1.25, 0.0])
+
+    def test_open_ended_direct_answer_keeps_its_reward_model_score(self):
+        scorer = SimpleNamespace(get_score=lambda messages, answer: 0.75)
+        rewards = agent.calculate_rewards(["hello"], ["你好，很高兴见到你。"], [[]], [[]], 1,
+                                          reward_model=scorer, device="cpu")
+        self.assertEqual(rewards.item(), 1.25)
+
+    def test_commas_can_separate_numeric_answers_or_group_thousands(self):
+        self.assertEqual(agent.validate_gt_in_text("16.1111,0.92", ["16.1111", "0.92"]), {"16.1111", "0.92"})
+        self.assertEqual(agent.validate_gt_in_text("答案是 2,4。", ["2", "4", "24"]), {"2", "4"})
+        self.assertEqual(agent.validate_gt_in_text("1,234.50", ["1234.5", "1", "234.50"]), {"1234.5"})
+
     def test_different_cities_can_require_two_calls_of_the_same_tool(self):
         queries = [call("get_current_weather", location=city) for city in ("西安", "成都")]
         answer = "西安16°C、大风，成都18°C、小雨。"
