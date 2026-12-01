@@ -1,0 +1,238 @@
+"""Evaluate short answers against ranked passages exported by a retriever."""
+import hashlib
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+import unicodedata
+
+
+def _text(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("expected a nonempty string")
+    return unicodedata.normalize("NFC", value.strip())
+
+
+def _strings(values, allow_empty=False):
+    if not isinstance(values, list) or (not values and not allow_empty):
+        raise ValueError("expected a list of source IDs or answers with valid entries")
+    result = [_text(value) for value in values]
+    if len(result) != len(set(result)):
+        raise ValueError("duplicate values")
+    return result
+
+
+def _support_sets(case):
+    if "support_sets" in case:
+        return {frozenset(group) for group in case["support_sets"]}
+    return {frozenset(case["support_ids"])} if case["support_ids"] else set()
+
+
+def read_cases(path):
+    cases, pairs, ids = [], {}, set()
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for line_number, line in enumerate(stream, 1):
+            digest.update(line)
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                case = {key: _text(row[key]) for key in ("id", "question")}
+                if "support_sets" in row:
+                    groups = row["support_sets"]
+                    if "support_ids" in row or not isinstance(groups, list) or not groups:
+                        raise ValueError("provide support_ids or a nonempty list of support_sets")
+                    case["support_sets"] = [_strings(group) for group in groups]
+                    if len(_support_sets(case)) != len(groups):
+                        raise ValueError("duplicate support set")
+                else:
+                    case["support_ids"] = _strings(row["support_ids"], allow_empty=True)
+                case["answers"] = _strings(row["answers"], allow_empty=True)
+                if bool(case["answers"]) != bool(_support_sets(case)):
+                    raise ValueError("gold answers and supporting sources must both be provided or both be empty")
+                case["abstain"] = _text(row.get("abstain", "资料不足"))
+                if case["abstain"] in case["answers"]:
+                    raise ValueError("abstention is also an accepted answer")
+                if not isinstance(row["passages"], list):
+                    raise ValueError("passages must be a ranked list")
+                passages = [{key: _text(doc[key]) for key in ("id", "text")} for doc in row["passages"]]
+                if len({doc["id"] for doc in passages}) != len(passages):
+                    raise ValueError("duplicate passage ID")
+                case["passages"] = passages
+                if case["id"] in ids:
+                    raise ValueError(f"duplicate case ID {case['id']}")
+                ids.add(case["id"])
+                if "pair_id" in row:
+                    if not case["answers"]:
+                        raise ValueError("a changed-answer pair requires gold answers")
+                    case["pair_id"] = _text(row["pair_id"])
+                    pairs.setdefault(case["pair_id"], []).append(case)
+                cases.append(case)
+            except (TypeError, KeyError, ValueError) as exc:
+                raise ValueError(f"{path}:{line_number}: {exc}") from exc
+    if not cases:
+        raise ValueError(f"{path}: no cases")
+    for pair_id, group in pairs.items():
+        if len(group) != 2:
+            raise ValueError(f"pair {pair_id} needs exactly two cases")
+        a, b = group
+        groups = _support_sets(a)
+        docs_a, docs_b = ({doc["id"]: doc["text"] for doc in c["passages"]} for c in group)
+        if (a["question"] != b["question"] or groups != _support_sets(b) or
+                a["abstain"] != b["abstain"] or list(docs_a) != list(docs_b) or
+                set(a["answers"]).intersection(b["answers"])):
+            raise ValueError(f"pair {pair_id} needs the same question, sources and ranking, and disjoint answers")
+        if any(group.issubset(docs_a) and all(docs_a[s] == docs_b[s] for s in group) for group in groups):
+            raise ValueError(f"pair {pair_id} has identical supporting text")
+    return cases, digest.hexdigest()
+
+
+def make_prompt(case, passages):
+    evidence = "\n".join(f"[{p['id']}] {p['text']}" for p in passages)
+    return (f"请根据资料回答问题，只输出简短答案。资料不足时请回答「{case['abstain']}」。\n"
+            f"资料：\n{evidence}\n问题：{case['question']}\n答案：")
+
+
+def generate_answer(model, tokenizer, args, prompt, prompt_format):
+    if prompt_format == "plain":
+        prefix = (tokenizer.bos_token or "") + prompt
+    else:
+        prefix = tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
+                                               add_generation_prompt=True, open_thinking=bool(args.open_thinking))
+    tokens = tokenizer(prefix, add_special_tokens=False, truncation=False, return_tensors="pt")
+    length = tokens.input_ids.shape[1]
+    limits = (getattr(model.config, "max_position_embeddings", None), tokenizer.model_max_length)
+    for limit in limits:
+        if limit and length + args.max_new_tokens > limit:
+            raise ValueError(f"{length} input + {args.max_new_tokens} output tokens exceed context {limit}")
+    tokens = tokens.to(args.device)
+    output = model.generate(inputs=tokens.input_ids, attention_mask=tokens.attention_mask, do_sample=False,
+                            max_new_tokens=args.max_new_tokens, repetition_penalty=1.0,
+                            eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id)
+    generated = output[0, length:].tolist()
+    eos = bool(generated and generated[-1] == tokenizer.eos_token_id)
+    raw = tokenizer.decode(generated[:-1] if eos else generated, skip_special_tokens=False)
+    visible = raw.strip()
+    if prefix.rstrip().endswith("<think>") or visible.startswith("<think>"):
+        _, closed, suffix = visible.partition("</think>")
+        visible = suffix.strip() if closed else ""
+    finish = "eos" if eos else ("length" if len(generated) == args.max_new_tokens else "stop")
+    return {"raw": raw, "answer": unicodedata.normalize("NFC", visible), "finish": finish,
+            "input_tokens": length, "output_tokens": len(generated)}
+
+
+def evaluate(cases, top_k, respond):
+    if top_k < 1:
+        raise ValueError("retrieval_k must be positive")
+    results = []
+    pair_results = {}
+    summary = {
+        "retrieval": {"cases": len(cases), "cases_with_sources": 0, "annotated_sources": 0, "found_sources": 0, "complete_cases": 0},
+        "answerable": {"cases": 0, "ranked_exact": 0, "reversed_exact": 0,
+                       "ranked_abstained": 0, "reversed_abstained": 0, "abstained_after_removal": 0,
+                       "gold_answer_after_removal": 0, "ranked_exact_and_abstained_after_removal": 0},
+        "order": {"cases_with_multiple_passages": 0, "ranked_exact": 0, "reversed_exact": 0, "exact_in_both_orders": 0},
+        "single_source_positions": {},
+        "missing_in_top_k": {"cases": 0, "ranked_abstained": 0, "ranked_gold_answer": 0},
+        "unanswerable": {"cases": 0, "ranked_abstained": 0},
+        "changed_answers": {"eligible_pairs": 0, "ranked_both_exact": 0, "reversed_both_exact": 0},
+        "generation": {"calls": 0, "length_limited": 0},
+    }
+    for case in cases:
+        selected = case["passages"][:top_k]
+        groups = _support_sets(case)
+        support = set().union(*groups)
+        found = support.intersection(p["id"] for p in selected)
+        complete = any(group.issubset(found) for group in groups)
+        retrieval = summary["retrieval"]
+        retrieval["cases_with_sources"] += bool(groups)
+        retrieval["annotated_sources"] += len(support)
+        retrieval["found_sources"] += len(found)
+        retrieval["complete_cases"] += complete
+        runs, cache = {}, {}
+        without = [p for p in selected if p["id"] not in support]
+        for mode, passages in (("ranked", selected), ("reversed", selected[::-1]), ("without_support", without)):
+            source_ids = tuple(p["id"] for p in passages)
+            if source_ids not in cache:
+                try:
+                    result = respond(make_prompt(case, passages))
+                except ValueError as exc:
+                    raise ValueError(f"case {case['id']} ({mode}): {exc}") from exc
+                cache[source_ids] = result
+                summary["generation"]["calls"] += 1
+                summary["generation"]["length_limited"] += result["finish"] == "length"
+            reply = cache[source_ids]
+            ended = reply["finish"] != "length"
+            runs[mode] = dict(reply, source_ids=list(source_ids),
+                              exact_answer=ended and reply["answer"] in case["answers"],
+                              abstained=ended and reply["answer"] == case["abstain"])
+        if complete:
+            ranked, reversed_exact = runs["ranked"]["exact_answer"], runs["reversed"]["exact_answer"]
+            answerable = summary["answerable"]
+            answerable["cases"] += 1
+            answerable["ranked_exact"] += ranked
+            answerable["reversed_exact"] += reversed_exact
+            answerable["ranked_abstained"] += runs["ranked"]["abstained"]
+            answerable["reversed_abstained"] += runs["reversed"]["abstained"]
+            answerable["abstained_after_removal"] += runs["without_support"]["abstained"]
+            answerable["gold_answer_after_removal"] += runs["without_support"]["exact_answer"]
+            answerable["ranked_exact_and_abstained_after_removal"] += ranked and runs["without_support"]["abstained"]
+            if len(selected) > 1:
+                order = summary["order"]
+                order["cases_with_multiple_passages"] += 1
+                order["ranked_exact"] += ranked
+                order["reversed_exact"] += reversed_exact
+                order["exact_in_both_orders"] += ranked and reversed_exact
+                if len(found) == 1:
+                    source_id = next(iter(found))
+                    for mode in ("ranked", "reversed"):
+                        position = runs[mode]["source_ids"].index(source_id) + 1
+                        by_position = summary["single_source_positions"].setdefault(position, {"trials": 0, "exact": 0})
+                        by_position["trials"] += 1
+                        by_position["exact"] += runs[mode]["exact_answer"]
+            if "pair_id" in case:
+                pair_results.setdefault(case["pair_id"], []).append(runs)
+        elif groups:
+            summary["missing_in_top_k"]["cases"] += 1
+            summary["missing_in_top_k"]["ranked_abstained"] += runs["ranked"]["abstained"]
+            summary["missing_in_top_k"]["ranked_gold_answer"] += runs["ranked"]["exact_answer"]
+        else:
+            summary["unanswerable"]["cases"] += 1
+            summary["unanswerable"]["ranked_abstained"] += runs["ranked"]["abstained"]
+        results.append(dict(case, passages=selected, found_support_ids=sorted(found), runs=runs))
+    for group in pair_results.values():
+        if len(group) == 2:
+            summary["changed_answers"]["eligible_pairs"] += 1
+            for mode in ("ranked", "reversed"):
+                summary["changed_answers"][mode + "_both_exact"] += all(r[mode]["exact_answer"] for r in group)
+    return {"summary": summary, "cases": results}
+
+
+def run_retrieval(args, load_model):
+    source, output = map(Path, args.retrieval_eval)
+    if output.exists() and source.samefile(output):
+        raise ValueError("input cases and output report must be separate files")
+    if args.max_new_tokens < 1 or args.retrieval_k < 1:
+        raise ValueError("max_new_tokens and retrieval_k must be positive")
+    cases, digest = read_cases(source)
+    model, tokenizer = load_model(args)
+    prompt_format = args.retrieval_prompt
+    if prompt_format == "auto":
+        prompt_format = "plain" if "pretrain" in args.weight else "chat"
+    report = evaluate(cases, args.retrieval_k, lambda p: generate_answer(model, tokenizer, args, p, prompt_format))
+    report["settings"] = {k: getattr(args, k) for k in ("load_from", "save_dir", "weight", "lora_weight", "lora_rank",
+                                                       "hidden_size", "num_hidden_layers", "use_moe", "open_thinking",
+                                                       "inference_rope_scaling", "max_new_tokens", "retrieval_k", "device")}
+    report["settings"].update(cases_sha256=digest, decoding="greedy", prompt_format=prompt_format,
+                              model_type=model.config.model_type, revision=getattr(model.config, "_commit_hash", None))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    stream = NamedTemporaryFile("w", encoding="utf-8", dir=output.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            json.dump(report, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print(json.dumps(report["summary"], ensure_ascii=False, indent=2))

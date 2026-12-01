@@ -1,0 +1,5 @@
+{"id":"locker-a","pair_id":"locker","question":"青禾馆的取件柜编号是多少？","support_ids":["green"],"answers":["2","2。","青禾馆的取件柜编号是2。"],"passages":[{"id":"green","text":"青禾馆的取件柜编号是2。"},{"id":"lake","text":"镜湖馆的取件柜编号是7。"}]}
+{"id":"locker-b","pair_id":"locker","question":"青禾馆的取件柜编号是多少？","support_ids":["green"],"answers":["7","7。","青禾馆的取件柜编号是7。"],"passages":[{"id":"green","text":"青禾馆的取件柜编号是7。"},{"id":"lake","text":"镜湖馆的取件柜编号是2。"}]}
+{"id":"opening","question":"周六开放的是哪个阅览室，几点开门？","support_ids":["rota","hours"],"answers":["松柏室，09:30","周六开放的是松柏室，09:30开门。"],"passages":[{"id":"rota","text":"周六开放松柏室，周日开放银杏室。"},{"id":"hours","text":"松柏室的开门时间为09:30，银杏室的开门时间为08:00。"}]}
+{"id":"missing","question":"青禾馆领取凭条是什么颜色？","support_ids":["green-ticket"],"answers":["蓝色"],"passages":[{"id":"lake-ticket","text":"镜湖馆的领取凭条是黄色。"}]}
+{"id":"unanswerable","question":"青禾馆明年将增设几个取件柜？","support_ids":[],"answers":[],"passages":[{"id":"notice","text":"青禾馆的扩建方案尚未确定。"}]}

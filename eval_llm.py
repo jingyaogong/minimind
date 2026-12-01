@@ -20,7 +20,7 @@ def init_model(args):
             inference_rope_scaling=args.inference_rope_scaling
         ))
         moe_suffix = '_moe' if args.use_moe else ''
-        ckp = f'./{args.save_dir}/{args.weight}_{args.hidden_size}{moe_suffix}.pth'
+        ckp = os.path.join(args.save_dir, f'{args.weight}_{args.hidden_size}{moe_suffix}.pth')
         model.load_state_dict(torch.load(ckp, map_location=args.device), strict=True)
         if args.lora_weight != 'None':
             apply_lora(model, rank=args.lora_rank)
@@ -42,7 +42,10 @@ def main():
     parser.add_argument('--num_hidden_layers', default=8, type=int, help="隐藏层数量")
     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="是否使用MoE架构（0=否，1=是）")
     parser.add_argument('--inference_rope_scaling', default=False, action='store_true', help="启用RoPE位置编码外推（4倍，仅解决位置编码问题）")
-    parser.add_argument('--max_new_tokens', default=8192, type=int, help="最大生成长度（注意：并非模型实际长文本能力）")
+    parser.add_argument('--max_new_tokens', type=int, help="最大生成长度（对话默认8192，检索评测默认64）")
+    parser.add_argument('--retrieval_eval', nargs=2, metavar=('CASES', 'REPORT'), help="用已排序的 JSONL 检索结果评测并写出 JSON 报告")
+    parser.add_argument('--retrieval_k', default=3, type=int, help="每个问题采用的前 k 段检索资料")
+    parser.add_argument('--retrieval_prompt', choices=['auto', 'plain', 'chat'], default='auto', help="固定检索评测模板，auto 沿用权重名称判断")
     parser.add_argument('--temperature', default=0.85, type=float, help="生成温度，控制随机性（0-1，越大越随机）")
     parser.add_argument('--top_p', default=0.95, type=float, help="nucleus采样阈值（0-1）")
     parser.add_argument('--open_thinking', default=0, type=int, help="是否开启自适应思考（0=否，1=是）")
@@ -50,6 +53,12 @@ def main():
     parser.add_argument('--show_speed', default=1, type=int, help="显示decode速度（tokens/s）")
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str, help="运行设备")
     args = parser.parse_args()
+    if args.max_new_tokens is None:
+        args.max_new_tokens = 64 if args.retrieval_eval else 8192
+    if args.retrieval_eval:
+        from scripts.eval_retrieval import run_retrieval
+        run_retrieval(args, init_model)
+        return
     
     prompts = [
         '你有什么特长？',

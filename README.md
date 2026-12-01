@@ -375,6 +375,14 @@ python eval_llm.py --weight full_sft
 
 > `--weight` 用于指定权重名称前缀，例如 `pretrain`、`full_sft` 等；更多参数可直接参考 `eval_llm.py`
 
+**用检索结果比较不同训练阶段的模型。** 把检索器按相关性排序的段落保存成 JSONL，每行包含一个问题、段落及其 ID、回答所需的全部来源 ID 和可接受的完整短答。若一份公告可以替代两份原始资料，可用 `"support_sets": [["公告"], ["排班", "时间表"]]` 表示，召回任一完整组合即可作答。原始资料没有答案时，`support_ids` 和 `answers` 均填空列表。[示例数据](dataset/retrieval_eval_example.jsonl)
+
+```bash
+python eval_llm.py --weight full_sft --retrieval_eval dataset/retrieval_eval_example.jsonl retrieval-sft.json --retrieval_k 2
+```
+
+评测先取前 k 段，再分别按原序、倒序、移除所需来源三种方式做贪心生成，每次默认最多 64 个新词元。报告分别记录召回的来源数、完整短答命中、缺少证据时按约定作答的次数，以及每次看到的资料和原始回复。用 `abstain` 指定缺证短答，默认是“资料不足”。有多个可接受表述时写入 `answers`。计分保留大小写和标点，达到生成上限的回答单列。跨检查点比较时，用 `--retrieval_prompt plain` 或 `--retrieval_prompt chat` 固定模板。可用相同 `pair_id` 标记两行问题和来源排序相同、事实及标准答案已改变的样本，检查模型能否在两次都答对。
+
 <details>
 <summary>注：其它须知</summary>
 
