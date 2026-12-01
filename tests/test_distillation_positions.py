@@ -1,0 +1,88 @@
+import copy
+from contextlib import nullcontext
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from trainer import train_distillation as trainer
+from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
+import torch
+import torch.nn.functional as F
+
+
+def make_model(vocab_size, moe=False):
+    config = MiniMindConfig(hidden_size=32, num_hidden_layers=1, vocab_size=vocab_size, num_attention_heads=2,
+                            num_key_value_heads=1, intermediate_size=48, moe_intermediate_size=48,
+                            max_position_embeddings=32, use_moe=moe, num_experts=2)
+    return MiniMindForCausalLM(config)
+
+
+class DistillationPositionTests(unittest.TestCase):
+    def check_batch(self, labels, alpha=0.5, moe=False, with_teacher=True):
+        torch.manual_seed(4)
+        x = torch.randint(0, 31, labels.shape)
+        student = make_model(32, moe)
+        reference = copy.deepcopy(student)
+        teacher = make_model(40).eval() if with_teacher else None
+        shifted = labels[:, 1:]
+        supervised = shifted.ne(-100)
+        prediction = reference(x)
+        logits = prediction.logits[:, :-1]
+        flat_ce = F.cross_entropy(logits.reshape(-1, 32), shifted.reshape(-1), ignore_index=-100, reduction="none")
+        ce = (flat_ce * supervised.flatten()).sum() / supervised.sum().clamp_min(1)
+        kl = logits.sum() * 0
+        if with_teacher and supervised.any():
+            with torch.no_grad():
+                distribution = (teacher(x).logits[:, :-1, :32][supervised] / 1.5).softmax(-1)
+            kl = 1.5**2 * F.kl_div((logits[supervised] / 1.5).log_softmax(-1), distribution, reduction="batchmean")
+        expected = alpha * (ce + prediction.aux_loss) + (1-alpha) * kl
+        expected.backward()
+
+        # Observe the real lm_head inputs as well as gradients and the logged training losses.
+        shapes = []
+        def observe(module, inputs):
+            shapes.append(tuple(inputs[0].shape[:2]))
+        student.lm_head.register_forward_pre_hook(observe)
+        if teacher is not None:
+            teacher.lm_head.register_forward_pre_hook(observe)
+        optimizer = torch.optim.SGD(student.parameters(), lr=0.01)
+        captured = {}
+        def capture(opt, args, kwargs):
+            captured.update({k: p.grad.detach().clone() for k, p in student.named_parameters() if p.grad is not None})
+        optimizer.register_step_pre_hook(capture)
+        settings = SimpleNamespace(device="cpu", epochs=1, learning_rate=0.01, warmup_ratio=0, grad_clip=1e6,
+                                   accumulation_steps=1, log_interval=1, save_interval=10)
+        log = Mock()
+        with patch.multiple(trainer, create=True, args=settings, model=student, optimizer=optimizer,
+                            autocast_ctx=nullcontext(), scaler=torch.amp.GradScaler(enabled=False),
+                            Logger=Mock(), is_main_process=lambda: False):
+            trainer.train_epoch(0, [(x, labels)], 1, teacher, student.config, wandb=log, alpha=alpha, temperature=1.5)
+        metrics = log.log.call_args.args[0]
+        self.assertAlmostEqual(metrics["ce_loss"], ce.item(), places=5)
+        self.assertAlmostEqual(metrics["distill_loss"], kl.item(), places=5)
+        self.assertAlmostEqual(metrics["loss"], expected.item(), places=5)
+        for name, param in reference.named_parameters():
+            if param.grad is not None:
+                torch.testing.assert_close(captured[name], param.grad, atol=2e-6, rtol=2e-5, msg=lambda m: name+"\n"+m)
+        selected = int(supervised.any(dim=0).sum())
+        self.assertEqual(shapes, [(labels.shape[0], selected)] * (2 if with_teacher else 1))
+        if teacher is not None:
+            self.assertTrue(all(p.grad is None for p in teacher.parameters()))
+
+    def test_distinct_positions_shared_positions_and_ignored_row(self):
+        self.check_batch(torch.tensor([[19, 5, -100, -100, 3, 2, -100],
+                                       [-100, -100, 6, -100, 7, -100, -100],
+                                       [-100, -100, -100, -100, -100, -100, -100]]))
+
+    def test_all_ignored_batch_is_finite_and_differentiable(self):
+        self.check_batch(torch.full((2, 7), -100))
+
+    def test_dense_positions_with_moe_and_unequal_vocabularies(self):
+        self.check_batch(torch.tensor([[7, 2, 4, 3, 5], [1, 2, 8, 6, 7]]), alpha=0.25, moe=True)
+
+    def test_ce_only_without_teacher_and_last_target(self):
+        self.check_batch(torch.tensor([[-100, -100, -100, -100, 2]]), alpha=1, with_teacher=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

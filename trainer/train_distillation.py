@@ -46,46 +46,45 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
         teacher_model.requires_grad_(False)
 
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
+        # labels at time t+1 are predicted from hidden states at time t.
+        rows, times = (labels[:, 1:] != -100).nonzero(as_tuple=True)
+        columns, offsets = times.unique(sorted=True, return_inverse=True)
+        targets = labels[rows, times + 1].to(args.device)
+        active = (rows.to(args.device), offsets.to(args.device))
+        columns = columns.to(args.device)
         input_ids = input_ids.to(args.device)
-        labels = labels.to(args.device)
-        loss_mask = (labels[..., 1:] != -100).float()
         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
         for param_group in optimizer.param_groups:
             param_group['lr'] = lr
 
         # 前向传播（学生模型）
         with autocast_ctx:
-            res = model(input_ids)
-            student_logits = res.logits[..., :-1, :].contiguous()
+            res = model(input_ids, logits_to_keep=columns)
+            student_logits = res.logits[active]
+            aux_loss = res.aux_loss
+            del res
 
         # 教师模型前向传播（只在eval & no_grad）
         if teacher_model is not None:
             with torch.no_grad():
-                teacher_logits = teacher_model(input_ids).logits[..., :-1, :].contiguous()
-                vocab_size_student = student_logits.size(-1)
-                teacher_logits = teacher_logits[..., :vocab_size_student]
+                teacher_logits = teacher_model(input_ids, logits_to_keep=columns).logits[active]
+                teacher_logits = teacher_logits[:, :student_logits.size(-1)]
 
         # ========== 计算损失 ==========
         # 1) Ground-Truth CE Loss
-        shift_labels = labels[..., 1:].contiguous()
-        loss_mask_flat = loss_mask.view(-1)
-        ce_loss = F.cross_entropy(
-            student_logits.view(-1, student_logits.size(-1)),
-            shift_labels.view(-1),
-            ignore_index=-100,
-            reduction='none'
-        )
-        ce_loss_raw = torch.sum(ce_loss * loss_mask_flat) / (loss_mask_flat.sum() + 1e-8)
-        if lm_config_student.use_moe: ce_loss = ce_loss_raw + res.aux_loss
+        token_losses = F.cross_entropy(student_logits, targets, reduction='none')
+        ce_loss_raw = token_losses.sum(dtype=torch.promote_types(token_losses.dtype, torch.float32)) / max(1, targets.numel())
+        if lm_config_student.use_moe: ce_loss = ce_loss_raw + aux_loss
         else: ce_loss = ce_loss_raw
 
         # 2) Distillation Loss
         if teacher_model is not None:
             distill_loss = distillation_loss(
-                student_logits.view(-1, student_logits.size(-1))[loss_mask_flat == 1],
-                teacher_logits.view(-1, teacher_logits.size(-1))[loss_mask_flat == 1],
+                student_logits,
+                teacher_logits,
                 temperature=temperature
             )
+            del teacher_logits
         else:
             distill_loss = torch.tensor(0.0, device=args.device)
 
@@ -105,7 +104,7 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
             spend_time = time.time() - start_time
             current_loss = loss.item() * args.accumulation_steps
             current_ce_loss = ce_loss_raw.item()
-            current_aux_loss = res.aux_loss.item() if lm_config_student.use_moe else 0.0
+            current_aux_loss = aux_loss.item() if lm_config_student.use_moe else 0.0
             current_lr = optimizer.param_groups[-1]['lr']
             eta_min = spend_time / max(step - start_step, 1) * (iters - step) // 60
             
@@ -133,7 +132,7 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
             model.train()
             del state_dict
 
-        del input_ids, labels, loss_mask, res, student_logits, ce_loss, distill_loss, loss
+        del input_ids, student_logits, token_losses, ce_loss, distill_loss, loss
 
 
 if __name__ == "__main__":
