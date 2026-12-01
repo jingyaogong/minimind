@@ -186,18 +186,29 @@ def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_ge
 
 # ======== Reward 计算 ========
 _NUMBER = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_TEMPERATURE = re.compile(
+    rf"(?<![A-Za-z0-9_.+-])(?P<value>{_NUMBER})\s*"
+    r"(?:(?P<celsius>°\s*C|℃|摄氏度|(?:degrees?\s+)?Celsius)|°\s*F|℉|华氏度|(?:degrees?\s+)?Fahrenheit)"
+    r"(?![A-Za-z0-9_])", re.IGNORECASE,
+)
 
 
 def validate_gt_in_text(text, gt_list):
-    text = str(text)
+    text = str(text).replace("−", "-")
     tokens = re.findall(rf'(?<![A-Za-z0-9_.]){_NUMBER}(?![A-Za-z0-9_]|\.\d)', text)
     numbers = [float(token.replace(',', '')) for token in tokens]
+    temperatures = [(float(match["value"].replace(",", "")), bool(match["celsius"]))
+                    for match in _TEMPERATURE.finditer(text)]
     found = set()
     for target in gt_list:
-        value = str(target).strip()
+        value = str(target).strip().replace("−", "-")
         if re.fullmatch(_NUMBER, value):
             expected = float(value.replace(',', ''))
             if any(abs(expected - number) < 1e-6 for number in numbers):
+                found.add(target)
+        elif match := _TEMPERATURE.fullmatch(value):
+            expected = float(match["value"].replace(",", ""))
+            if any(unit == bool(match["celsius"]) and abs(expected - number) < 1e-6 for number, unit in temperatures):
                 found.add(target)
         elif value and value.lower() in text.lower():
             found.add(target)
@@ -209,7 +220,7 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
         reward, answer = 0.0, response
         sample_idx = idx // num_gen
         tools = tools_batch[sample_idx]
-        gt = gt_batch[sample_idx]
+        gt = gt_batch[sample_idx] if gt_batch is not None else []
         turn_outputs = turn_outputs_batch[idx] if turn_outputs_batch is not None else [response]
         unfinished = unfinished_batch[idx] if unfinished_batch is not None else False
         turn_answers = [turn.split('</think>', 1)[-1].strip() if '</think>' in turn else turn.strip() for turn in turn_outputs]

@@ -75,14 +75,22 @@ class AgentRewardFactsTest(unittest.TestCase):
 
     def test_open_ended_direct_answer_keeps_its_reward_model_score(self):
         scorer = SimpleNamespace(get_score=lambda messages, answer: 0.75)
-        rewards = agent.calculate_rewards(["hello"], ["你好，很高兴见到你。"], [[]], [[]], 1,
-                                          reward_model=scorer, device="cpu")
-        self.assertEqual(rewards.item(), 1.25)
+        for targets in ([[]], None):
+            rewards = agent.calculate_rewards(["hello"], ["你好，很高兴见到你。"], targets, [[]], 1,
+                                              reward_model=scorer, device="cpu")
+            self.assertEqual(rewards.item(), 1.25)
 
     def test_commas_can_separate_numeric_answers_or_group_thousands(self):
         self.assertEqual(agent.validate_gt_in_text("16.1111,0.92", ["16.1111", "0.92"]), {"16.1111", "0.92"})
         self.assertEqual(agent.validate_gt_in_text("答案是 2,4。", ["2", "4", "24"]), {"2", "4"})
         self.assertEqual(agent.validate_gt_in_text("1,234.50", ["1234.5", "1", "234.50"]), {"1234.5"})
+
+    def test_temperature_targets_match_the_signed_value_and_scale(self):
+        for answer in ("西安16°C，大风。", "西安 16.0 摄氏度，大风。", "16 degrees Celsius，大风。", "16℃，大风。"):
+            self.assertEqual(agent.validate_gt_in_text(answer, ["16°C", "大风"]), {"16°C", "大风"})
+        for answer in ("116°C", "-16°C", "−16°C", "16℉", "16.5°C", "16"):
+            self.assertFalse(agent.validate_gt_in_text(answer, ["16°C"]))
+        self.assertEqual(agent.validate_gt_in_text("零下读数为 -4.5 华氏度。", ["-4.50°F"]), {"-4.50°F"})
 
     def test_different_cities_can_require_two_calls_of_the_same_tool(self):
         queries = [call("get_current_weather", location=city) for city in ("西安", "成都")]
