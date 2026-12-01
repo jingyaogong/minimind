@@ -381,7 +381,9 @@ python eval_llm.py --weight full_sft
 python eval_llm.py --weight full_sft --retrieval_eval dataset/retrieval_eval_example.jsonl retrieval-sft.json --retrieval_k 2
 ```
 
-评测先取前 k 段，再分别按原序、倒序、移除所需来源三种方式做贪心生成，每次默认最多 64 个新词元。报告分别记录召回的来源数、完整短答命中、缺少证据时按约定作答的次数，以及每次看到的资料和原始回复。用 `abstain` 指定缺证短答，默认是“资料不足”。有多个可接受表述时写入 `answers`。计分保留大小写和标点，达到生成上限的回答单列。跨检查点比较时，用 `--retrieval_prompt plain` 或 `--retrieval_prompt chat` 固定模板。可用相同 `pair_id` 标记两行问题和来源排序相同、事实及标准答案已改变的样本，检查模型能否在两次都答对。
+评测先取前 k 段，再按原序、倒序、移除所需来源三种条件做贪心生成。报告记录来源覆盖、完整短答命中、缺证时的回复，以及每次实际输入和模型原文。用 `answers` 列出可接受的完整表述，用 `abstain` 指定缺证短答（默认“资料不足”）。匹配保留大小写和标点，达到生成上限的回答单列。每次默认最多生成 64 个新词元。
+
+要检验模型是否会随资料改变答案，可为问题和来源排序相同、事实及答案不同的两行设置同一 `pair_id`。报告分别给出两次自由生成都命中的题对数，以及两次都给当下正确答案更高概率的题对数。后者在每次实际输入后比较两行各自的第一个标准答案，累加完整答案及结束词元的对数概率。候选答案长度会影响这个分数。跨检查点时用 `--retrieval_prompt plain` 或 `--retrieval_prompt chat` 固定模板，用 `--retrieval_instruction FILE` 读取自定义 UTF-8 指令，文件里的 `{abstain}` 会替换为该题的缺证短答。
 
 <details>
 <summary>注：其它须知</summary>

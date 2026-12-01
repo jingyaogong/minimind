@@ -1,9 +1,12 @@
 """Evaluate short answers against ranked passages exported by a retriever."""
 import hashlib
 import json
+import math
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import unicodedata
+
+DEFAULT_INSTRUCTION = "请根据资料回答问题，只输出简短答案。无法确定时请回答「{abstain}」。"
 
 
 def _text(value):
@@ -87,17 +90,18 @@ def read_cases(path):
     return cases, digest.hexdigest()
 
 
-def make_prompt(case, passages):
+def make_messages(case, passages, instruction):
     evidence = "\n".join(f"[{p['id']}] {p['text']}" for p in passages)
-    return (f"请根据资料回答问题，只输出简短答案。资料不足时请回答「{case['abstain']}」。\n"
-            f"资料：\n{evidence}\n问题：{case['question']}\n答案：")
+    messages = [{"role": "system", "content": instruction.replace("{abstain}", case["abstain"])}] if instruction else []
+    messages.append({"role": "user", "content": f"资料：\n{evidence}\n问题：{case['question']}\n答案："})
+    return messages
 
 
-def generate_answer(model, tokenizer, args, prompt, prompt_format):
+def generate_answer(model, tokenizer, args, messages, prompt_format):
     if prompt_format == "plain":
-        prefix = (tokenizer.bos_token or "") + prompt
+        prefix = (tokenizer.bos_token or "") + "\n".join(m["content"] for m in messages)
     else:
-        prefix = tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
+        prefix = tokenizer.apply_chat_template(messages, tokenize=False,
                                                add_generation_prompt=True, open_thinking=bool(args.open_thinking))
     tokens = tokenizer(prefix, add_special_tokens=False, truncation=False, return_tensors="pt")
     length = tokens.input_ids.shape[1]
@@ -117,11 +121,11 @@ def generate_answer(model, tokenizer, args, prompt, prompt_format):
         _, closed, suffix = visible.partition("</think>")
         visible = suffix.strip() if closed else ""
     finish = "eos" if eos else ("length" if len(generated) == args.max_new_tokens else "stop")
-    return {"raw": raw, "answer": unicodedata.normalize("NFC", visible), "finish": finish,
+    return {"prompt": prefix, "raw": raw, "answer": unicodedata.normalize("NFC", visible), "finish": finish,
             "input_tokens": length, "output_tokens": len(generated)}
 
 
-def evaluate(cases, top_k, respond):
+def evaluate(cases, top_k, respond, instruction=DEFAULT_INSTRUCTION):
     if top_k < 1:
         raise ValueError("retrieval_k must be positive")
     results = []
@@ -155,7 +159,7 @@ def evaluate(cases, top_k, respond):
             source_ids = tuple(p["id"] for p in passages)
             if source_ids not in cache:
                 try:
-                    result = respond(make_prompt(case, passages))
+                    result = respond(make_messages(case, passages, instruction))
                 except ValueError as exc:
                     raise ValueError(f"case {case['id']} ({mode}): {exc}") from exc
                 cache[source_ids] = result
@@ -208,29 +212,87 @@ def evaluate(cases, top_k, respond):
     return {"summary": summary, "cases": results}
 
 
+def score_continuations(model, tokenizer, device, prompt, candidates):
+    """Log probabilities of the specified token sequences, including their stop token."""
+    import torch
+
+    if prompt.rstrip().endswith("<think>"):
+        return {"skipped": "prompt opens a reasoning block"}
+    prefix = tokenizer.encode(prompt, add_special_tokens=False)
+    if not prefix:
+        return {"skipped": "empty prompt encoding"}
+    endings = [tokenizer.encode(text, add_special_tokens=False) for text in candidates]
+    eos = tokenizer.eos_token_id
+    if eos is None or any(not ids or eos in ids for ids in endings) or endings[0] == endings[1]:
+        return {"skipped": "candidates need distinct nonempty encodings without an embedded EOS"}
+    limits = (getattr(model.config, "max_position_embeddings", None), tokenizer.model_max_length)
+    if any(limit and len(prefix) + max(map(len, endings)) > limit for limit in limits):
+        return {"skipped": "candidate continuation exceeds the context window"}
+    scores = []
+    with torch.inference_mode():
+        for ending in endings:
+            # Predict the first answer token from the last prompt position, then predict EOS after the answer.
+            inputs = torch.tensor([prefix + ending], device=device)
+            labels = inputs.new_tensor(ending + [eos])
+            logits = model(input_ids=inputs, attention_mask=torch.ones_like(inputs)).logits[0, len(prefix) - 1:].float()
+            logp = logits.log_softmax(-1).gather(1, labels[:, None]).sum().item()
+            if not math.isfinite(logp):
+                return {"skipped": "nonfinite candidate log probability"}
+            scores.append({"log_probability": logp, "tokens_including_eos": len(labels)})
+    return {"scores": scores}
+
+
+def score_changed_answers(report, score):
+    pairs = {}
+    for row in report["cases"]:
+        if "pair_id" in row and any(g.issubset(row["found_support_ids"]) for g in _support_sets(row)):
+            pairs.setdefault(row["pair_id"], []).append(row)
+    details = []
+    counts = {mode: {"scored_pairs": 0, "both_preferred": 0} for mode in ("ranked", "reversed")}
+    for pair_id, rows in pairs.items():
+        if len(rows) != 2:
+            continue
+        candidates = [row["answers"][0] for row in rows]
+        entry = {"pair_id": pair_id, "case_ids": [row["id"] for row in rows], "candidates": candidates}
+        for mode in counts:
+            worlds = [score(row["runs"][mode]["prompt"], candidates) for row in rows]
+            entry[mode] = worlds
+            if all("scores" in world for world in worlds):
+                counts[mode]["scored_pairs"] += 1
+                preferred = [world["scores"][i]["log_probability"] > world["scores"][1-i]["log_probability"]
+                             for i, world in enumerate(worlds)]
+                counts[mode]["both_preferred"] += all(preferred)
+        details.append(entry)
+    report["summary"]["candidate_preferences"] = counts
+    report["candidate_scores"] = details
+
+
 def run_retrieval(args, load_model):
     source, output = map(Path, args.retrieval_eval)
-    if output.exists() and source.samefile(output):
-        raise ValueError("input cases and output report must be separate files")
+    instruction_path = Path(args.retrieval_instruction) if args.retrieval_instruction else None
+    if output.exists() and (source.samefile(output) or (instruction_path and instruction_path.samefile(output))):
+        raise ValueError("input files and output report must be separate files")
     if args.max_new_tokens < 1 or args.retrieval_k < 1:
         raise ValueError("max_new_tokens and retrieval_k must be positive")
     cases, digest = read_cases(source)
+    instruction = instruction_path.read_text(encoding="utf-8-sig").strip() if instruction_path else DEFAULT_INSTRUCTION
     model, tokenizer = load_model(args)
     prompt_format = args.retrieval_prompt
     if prompt_format == "auto":
         prompt_format = "plain" if "pretrain" in args.weight else "chat"
-    report = evaluate(cases, args.retrieval_k, lambda p: generate_answer(model, tokenizer, args, p, prompt_format))
+    report = evaluate(cases, args.retrieval_k, lambda m: generate_answer(model, tokenizer, args, m, prompt_format), instruction)
+    score_changed_answers(report, lambda p, choices: score_continuations(model, tokenizer, args.device, p, choices))
     report["settings"] = {k: getattr(args, k) for k in ("load_from", "save_dir", "weight", "lora_weight", "lora_rank",
                                                        "hidden_size", "num_hidden_layers", "use_moe", "open_thinking",
                                                        "inference_rope_scaling", "max_new_tokens", "retrieval_k", "device")}
-    report["settings"].update(cases_sha256=digest, decoding="greedy", prompt_format=prompt_format,
+    report["settings"].update(cases_sha256=digest, decoding="greedy", prompt_format=prompt_format, instruction=instruction,
                               model_type=model.config.model_type, revision=getattr(model.config, "_commit_hash", None))
     output.parent.mkdir(parents=True, exist_ok=True)
     stream = NamedTemporaryFile("w", encoding="utf-8", dir=output.parent, delete=False)
     temporary = Path(stream.name)
     try:
         with stream:
-            json.dump(report, stream, ensure_ascii=False, indent=2)
+            json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
             stream.write("\n")
         temporary.replace(output)
     finally:

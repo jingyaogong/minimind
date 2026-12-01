@@ -380,7 +380,9 @@ python eval_llm.py --weight full_sft
 python eval_llm.py --weight full_sft --retrieval_eval dataset/retrieval_eval_example.jsonl retrieval-sft.json --retrieval_k 2
 ```
 
-The evaluator takes the top k passages, then generates greedily in ranked order, reversed order and with the required sources removed. The default budget is 64 new tokens per response. The JSON report records source coverage, exact answers, abstentions, passages and raw replies. Set `abstain` to the expected reply when evidence is missing (default `资料不足`). List accepted variants in `answers`. Case and punctuation matter, and length-limited replies are recorded separately. Use `--retrieval_prompt plain` or `--retrieval_prompt chat` to hold the input template fixed across checkpoints. Two rows can share a `pair_id` when the question and source ranking are fixed but the facts and accepted answers change. Paired accuracy requires both answers to match.
+The evaluator takes the top k passages, then generates greedily in ranked order, reversed order and with the required sources removed. The report records source coverage, exact answers, abstentions, model inputs and raw replies. List accepted whole answers in `answers` and set `abstain` to the expected reply when evidence is missing (default `资料不足`). Case and punctuation matter. Length-limited replies are counted separately. The default budget is 64 new tokens per reply.
+
+Give two rows the same `pair_id` to test a change in facts while keeping the question and source ranking fixed. The report counts pairs where both generated answers are exact and, separately, pairs where the model gives the correct candidate higher probability in both settings. It compares each row’s first accepted answer against the other using summed token log probabilities, including EOS, after the actual input prompt. Candidate length affects this score. Use `--retrieval_prompt plain` or `--retrieval_prompt chat` to hold the template fixed across checkpoints. Supply a UTF-8 instruction with `--retrieval_instruction FILE` and use `{abstain}` to insert the expected reply for each row.
 
 <details>
 <summary>Note: Other Information</summary>

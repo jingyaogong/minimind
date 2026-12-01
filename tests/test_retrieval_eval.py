@@ -2,13 +2,14 @@ import argparse
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
 import torch
 from transformers import AutoTokenizer
 
-from scripts.eval_retrieval import evaluate, generate_answer, read_cases, run_retrieval
+from scripts.eval_retrieval import evaluate, generate_answer, read_cases, run_retrieval, score_changed_answers, score_continuations
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,8 +23,8 @@ def reply(answer, finish="eos"):
 class RetrievalReportTests(unittest.TestCase):
     def test_order_and_paired_answers_use_the_same_top_k(self):
         cases, _ = read_cases(EXAMPLE)
-        def read_first(prompt):
-            docs = [line for line in prompt.splitlines() if line.startswith("[")]
+        def read_first(messages):
+            docs = [line for line in messages[-1]["content"].splitlines() if line.startswith("[")]
             if docs and "取件柜编号" in docs[0]:
                 return reply(docs[0][-2])
             return reply("资料不足")
@@ -80,7 +81,7 @@ class RetrievalReportTests(unittest.TestCase):
         respond = Mock(return_value=reply("A"))
         summary = evaluate([row], 5, respond)["summary"]
         respond.assert_called_once()
-        self.assertNotIn("absent", respond.call_args.args[0])
+        self.assertNotIn("absent", respond.call_args.args[0][-1]["content"])
         self.assertEqual(summary["missing_in_top_k"], {"cases": 1, "ranked_abstained": 0, "ranked_gold_answer": 1})
         self.assertEqual(summary["retrieval"]["complete_cases"], 0)
 
@@ -92,7 +93,7 @@ class RetrievalReportTests(unittest.TestCase):
             path = Path(tmp) / "cases.jsonl"
             path.write_text(json.dumps(row), encoding="utf-8")
             cases, _ = read_cases(path)
-        result = evaluate(cases, 3, lambda p: reply("09:00" if "[bulletin]" in p else "Unknown"))
+        result = evaluate(cases, 3, lambda m: reply("09:00" if "[bulletin]" in m[-1]["content"] else "Unknown"))
         self.assertEqual(result["summary"]["retrieval"], {"cases": 1, "cases_with_sources": 1, "annotated_sources": 3,
                                                           "found_sources": 2, "complete_cases": 1})
         self.assertEqual(result["cases"][0]["runs"]["without_support"]["source_ids"], ["distractor"])
@@ -105,7 +106,7 @@ class RetrievalReportTests(unittest.TestCase):
             p, output = Path(tmp) / "bad.jsonl", Path(tmp) / "report.json"
             p.write_text("{}", encoding="utf-8")
             output.write_text("previous", encoding="utf-8")
-            args = argparse.Namespace(retrieval_eval=[p, output], max_new_tokens=4, retrieval_k=2)
+            args = argparse.Namespace(retrieval_eval=[p, output], retrieval_instruction=None, max_new_tokens=4, retrieval_k=2)
             load = Mock()
             with self.assertRaisesRegex(ValueError, "bad.jsonl:1"):
                 run_retrieval(args, load)
@@ -113,7 +114,27 @@ class RetrievalReportTests(unittest.TestCase):
             args.retrieval_eval = [p, p]
             with self.assertRaisesRegex(ValueError, "separate files"):
                 run_retrieval(args, load)
+            args.retrieval_eval, args.retrieval_instruction = [p, output], output
+            with self.assertRaisesRegex(ValueError, "separate files"):
+                run_retrieval(args, load)
             load.assert_not_called()
+
+    def test_candidate_preferences_require_a_switch_in_both_worlds(self):
+        rows, _ = read_cases(EXAMPLE)
+        def prose(messages):
+            return dict(reply("A longer answer."), prompt=messages[-1]["content"])
+        report = evaluate(rows, 2, prose)
+        def prefers_first_document(prompt, candidates):
+            first = next(s for s in prompt.splitlines() if s.startswith("["))
+            return {"scores": [{"log_probability": -1 if x in first else -3} for x in candidates]}
+        score_changed_answers(report, prefers_first_document)
+        self.assertEqual(report["summary"]["changed_answers"]["ranked_both_exact"], 0)
+        self.assertEqual(report["summary"]["candidate_preferences"],
+                         {"ranked": {"scored_pairs": 1, "both_preferred": 1}, "reversed": {"scored_pairs": 1, "both_preferred": 0}})
+        score_changed_answers(report, lambda p, c: {"scores": [{"log_probability": -1}, {"log_probability": -1}]})
+        self.assertEqual(report["summary"]["candidate_preferences"]["ranked"]["both_preferred"], 0)
+        score_changed_answers(report, lambda p, c: {"skipped": "no distinct encoding"})
+        self.assertEqual(report["summary"]["candidate_preferences"]["ranked"]["scored_pairs"], 0)
 
 
 class RetrievalGenerationTests(unittest.TestCase):
@@ -134,13 +155,34 @@ class RetrievalGenerationTests(unittest.TestCase):
                     ids = tok.encode(continuation, add_special_tokens=False) + [tok.eos_token_id]
                     return torch.cat([inputs, inputs.new_tensor([ids])], dim=1)
                 model.generate.side_effect = emit
-                result = generate_answer(model, tok, args, "Question", "chat")
+                messages = [{"role": "system", "content": "Use the records."}, {"role": "user", "content": "Question"}]
+                result = generate_answer(model, tok, args, messages, "chat")
                 self.assertEqual((result["answer"], result["finish"]), (expected, "eos"))
                 self.assertEqual(result["raw"], continuation)
+                self.assertIn("Use the records.", result["prompt"])
         args.weight = "pretrain"
         model.config.max_position_embeddings = 4
         with self.assertRaisesRegex(ValueError, "exceed context"):
-            generate_answer(model, tok, args, "a long passage " * 15, "plain")
+            generate_answer(model, tok, args, [{"role":"user", "content":"a long passage " * 15}], "plain")
+
+    def test_multitoken_likelihood_includes_every_continuation_token_and_eos(self):
+        tok = Mock(eos_token_id=5, model_max_length=32)
+        tok.encode.side_effect = lambda text, **kw: {"prompt":[1,2], "ab":[3,4], "a":[3]}[text]
+        transition = torch.eye(6)
+        transition[2,3], transition[3,4], transition[4,5] = 2, 3, 4
+        model = Mock()
+        model.config.max_position_embeddings = 32
+        def forward(input_ids, attention_mask):
+            self.assertTrue(torch.equal(attention_mask, torch.ones_like(input_ids)))
+            return SimpleNamespace(logits=transition[input_ids])
+        model.side_effect = forward
+        results = score_continuations(model, tok, "cpu", "prompt", ["ab","a"])["scores"]
+        lp = transition.log_softmax(-1)
+        self.assertAlmostEqual(results[0]["log_probability"], (lp[2,3]+lp[3,4]+lp[4,5]).item(), places=6)
+        self.assertAlmostEqual(results[1]["log_probability"], (lp[2,3]+lp[3,5]).item(), places=6)
+        self.assertEqual([r["tokens_including_eos"] for r in results], [3,2])
+        self.assertIn("skipped", score_continuations(model, tok, "cpu", "<think>\n", ["ab","a"]))
+        self.assertIn("skipped", score_continuations(model, tok, "cpu", "prompt", ["a","a"]))
 
 
 if __name__ == "__main__":
