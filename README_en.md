@@ -537,7 +537,7 @@ Place the downloaded dataset files in the `./dataset/` directory (✨ indicates 
 <details>
 <summary>Note: Brief Introduction to Each Dataset</summary>
 
-* `agent_rl.jsonl` -- Agentic RL main branch training data, for `train_agent.py` multi-turn Tool-Use / CISPO / GRPO training
+* `agent_rl.jsonl` -- Agentic RL main branch training data, for `train_agent.py` multi-turn Tool-Use / CISPO / GRPO training [Check training targets](dataset/dataset.md)
 * `agent_rl_math.jsonl` -- Agentic RL pure math supplementary data, suitable for multi-turn reasoning/tool-use scenarios with final verification targets (for RLVR)
 * `dpo.jsonl` -- RLHF stage preference training data (DPO)
 * `pretrain_t2t_mini`✨ -- `minimind-3` lightweight pretraining data, suitable for quick reproduction (recommended setting `max_seq_len≈768`)

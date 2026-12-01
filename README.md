@@ -538,7 +538,7 @@ MiniMind训练数据集下载地址： [ModelScope](https://www.modelscope.cn/da
 <details>
 <summary>注：各数据集简介</summary>
 
-* `agent_rl.jsonl` --Agentic RL 主线训练数据，用于 `train_agent.py` 的多轮 Tool-Use / CISPO / GRPO 训练
+* `agent_rl.jsonl` --Agentic RL 主线训练数据，用于 `train_agent.py` 的多轮 Tool-Use / CISPO / GRPO 训练 [校验目标检查](dataset/dataset.md)
 * `agent_rl_math.jsonl` --Agentic RL 纯数学补充数据，适合带最终校验目标的多轮推理/工具使用场景（用于RLVR）
 * `dpo.jsonl` --RLHF阶段偏好训练数据（DPO）
 * `pretrain_t2t_mini`✨ --`minimind-3` 轻量预训练数据，适合快速复现（推荐设置`max_seq_len≈768`）
