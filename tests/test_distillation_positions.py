@@ -18,7 +18,7 @@ def make_model(vocab_size, moe=False):
 
 
 class DistillationPositionTests(unittest.TestCase):
-    def check_batch(self, labels, alpha=0.5, moe=False, with_teacher=True):
+    def check_batch(self, labels, alpha=0.5, moe=False, with_teacher=True, use_selected=True):
         torch.manual_seed(4)
         x = torch.randint(0, 31, labels.shape)
         student = make_model(32, moe)
@@ -56,7 +56,9 @@ class DistillationPositionTests(unittest.TestCase):
         with patch.multiple(trainer, create=True, args=settings, model=student, optimizer=optimizer,
                             autocast_ctx=nullcontext(), scaler=torch.amp.GradScaler(enabled=False),
                             Logger=Mock(), is_main_process=lambda: False):
-            trainer.train_epoch(0, [(x, labels)], 1, teacher, student.config, wandb=log, alpha=alpha, temperature=1.5)
+            # An omitted option exercises the original full-projection path.
+            kwargs = {"supervised_logits": True} if use_selected else {}
+            trainer.train_epoch(0, [(x, labels)], 1, teacher, student.config, wandb=log, alpha=alpha, temperature=1.5, **kwargs)
         metrics = log.log.call_args.args[0]
         self.assertAlmostEqual(metrics["ce_loss"], ce.item(), places=5)
         self.assertAlmostEqual(metrics["distill_loss"], kl.item(), places=5)
@@ -64,8 +66,9 @@ class DistillationPositionTests(unittest.TestCase):
         for name, param in reference.named_parameters():
             if param.grad is not None:
                 torch.testing.assert_close(captured[name], param.grad, atol=2e-6, rtol=2e-5, msg=lambda m: name+"\n"+m)
-        head_calls = 1 + int(with_teacher and bool(supervised.any()))
-        self.assertEqual(shapes, [(int(supervised.sum()), student.config.hidden_size)] * head_calls)
+        head_calls = 1 + int(with_teacher and (not use_selected or bool(supervised.any())))
+        shape = (int(supervised.sum()), student.config.hidden_size) if use_selected else tuple(labels.shape)
+        self.assertEqual(shapes, [shape] * head_calls)
         if teacher is not None:
             self.assertTrue(all(p.grad is None for p in teacher.parameters()))
 
@@ -83,6 +86,10 @@ class DistillationPositionTests(unittest.TestCase):
 
     def test_ce_only_without_teacher_and_last_target(self):
         self.check_batch(torch.tensor([[-100, -100, -100, -100, 2]]), alpha=1, with_teacher=False)
+
+    def test_omitted_flag_keeps_full_projection_and_native_loss(self):
+        self.check_batch(torch.tensor([[1, 3, -100, 2], [-100, -100, 8, -100]]), use_selected=False)
+        self.check_batch(torch.full((2,4),-100), use_selected=False)
 
     def test_model_preserves_full_suffix_and_shared_column_logits(self):
         model = make_model(32).eval()

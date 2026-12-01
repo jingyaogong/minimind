@@ -790,6 +790,8 @@ torchrun --nproc_per_node 1 train_distillation.py
 python train_distillation.py
 ```
 
+显存紧张时可用 `python train_distillation.py --supervised_logits`。教师和学生仍读取完整上下文，只在监督标签对应的位置计算词表输出。默认使用全序列投影。混合精度下，两种投影的舍入差异可能改变后续权重，续训时建议沿用相同设置。
+
 ### 4' LoRA (Low-Rank Adaptation)
 
 LoRA 是一种常见的参数高效微调（Parameter-Efficient Fine-Tuning, PEFT）方法。相比全参数微调，它只更新少量新增参数，而保留原始模型主体权重不变，因此训练成本更低，也更适合做垂直场景适配。

@@ -38,7 +38,15 @@ def distillation_loss(student_logits, teacher_logits, temperature=1.0, reduction
     return (temperature ** 2) * kl
 
 
-def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_step=0, wandb=None, alpha=0.0, temperature=1.0):
+def _distillation_logits(network, input_ids, positions):
+    output = network(input_ids) if positions is None else network(input_ids, logit_indices=positions)
+    logits = output.logits
+    if positions is None:
+        logits = logits[..., :-1, :].contiguous().view(-1, logits.size(-1))
+    return logits, getattr(output, "aux_loss", None)
+
+
+def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_step=0, wandb=None, alpha=0.0, temperature=1.0, supervised_logits=False):
     start_time = time.time()
     
     if teacher_model is not None:
@@ -46,10 +54,16 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
         teacher_model.requires_grad_(False)
 
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
-        # labels at time t+1 are predicted from hidden states at time t.
-        rows, times = (labels[:, 1:] != -100).nonzero(as_tuple=True)
-        positions = (rows * input_ids.size(1) + times).to(args.device)
-        targets = labels[rows, times + 1].to(args.device)
+        if supervised_logits:
+            # Labels at time t+1 are predicted from hidden states at time t in the same example.
+            rows, times = (labels[:, 1:] != -100).nonzero(as_tuple=True)
+            positions = (rows * input_ids.size(1) + times).to(args.device)
+            targets = labels[rows, times + 1].to(args.device)
+            active = slice(None)
+        else:
+            positions = None
+            targets = labels[:, 1:].contiguous().view(-1).to(args.device)
+            active = targets != -100
         input_ids = input_ids.to(args.device)
         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
         for param_group in optimizer.param_groups:
@@ -57,24 +71,25 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
 
         # 前向传播（学生模型）
         with autocast_ctx:
-            res = model(input_ids, logit_indices=positions)
-            student_logits = res.logits
-            aux_loss = res.aux_loss
-            del res
+            student_logits, aux_loss = _distillation_logits(model, input_ids, positions)
 
         # ========== 计算损失 ==========
         # 1) Ground-Truth CE Loss
-        token_losses = F.cross_entropy(student_logits, targets, reduction='none')
-        ce_loss_raw = token_losses.sum(dtype=torch.promote_types(token_losses.dtype, torch.float32)) / max(1, targets.numel())
+        token_losses = F.cross_entropy(student_logits, targets, ignore_index=-100, reduction='none')
+        if supervised_logits:
+            ce_loss_raw = token_losses.sum(dtype=torch.promote_types(token_losses.dtype, torch.float32)) / max(1, targets.numel())
+        else:
+            loss_mask = active.float()
+            ce_loss_raw = (token_losses * loss_mask).sum() / (loss_mask.sum() + 1e-8)
         if lm_config_student.use_moe: ce_loss = ce_loss_raw + aux_loss
         else: ce_loss = ce_loss_raw
 
         # 2) Distillation Loss
-        if teacher_model is not None and targets.numel():
+        if teacher_model is not None and (not supervised_logits or targets.numel()):
             with torch.no_grad():
-                teacher_logits = teacher_model(input_ids, logit_indices=positions).logits
+                teacher_logits, _ = _distillation_logits(teacher_model, input_ids, positions)
                 teacher_logits = teacher_logits[:, :student_logits.size(-1)]
-            distill_loss = distillation_loss(student_logits, teacher_logits, temperature=temperature)
+            distill_loss = distillation_loss(student_logits[active], teacher_logits[active], temperature=temperature)
             del teacher_logits
         else:
             distill_loss = student_logits.sum() * 0.0 if teacher_model is not None else student_logits.new_zeros(())
@@ -155,6 +170,7 @@ if __name__ == "__main__":
     parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="是否自动检测&续训（0=否，1=是）")
     parser.add_argument('--alpha', default=0.5, type=float, help="CE损失权重，总损失=alpha*CE+(1-alpha)*KL")
     parser.add_argument('--temperature', default=1.5, type=float, help="蒸馏温度（推荐范围1.0-2.0）")
+    parser.add_argument('--supervised_logits', action='store_true', help="仅为有监督位置计算师生词表输出，减少显存占用")
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
     parser.add_argument("--wandb_project", type=str, default="MiniMind-Distillation", help="wandb项目名")
     parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="是否使用torch.compile加速（0=否，1=是）")
@@ -223,9 +239,9 @@ if __name__ == "__main__":
         loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
         if skip > 0: 
             Logger(f'Epoch [{epoch + 1}/{args.epochs}]: 跳过前{start_step}个step，从step {start_step + 1}开始')
-            train_epoch(epoch, loader, len(loader) + skip, teacher_model, lm_config_student, start_step, wandb, args.alpha, args.temperature)
+            train_epoch(epoch, loader, len(loader) + skip, teacher_model, lm_config_student, start_step, wandb, args.alpha, args.temperature, args.supervised_logits)
         else:
-            train_epoch(epoch, loader, len(loader), teacher_model, lm_config_student, 0, wandb, args.alpha, args.temperature)
+            train_epoch(epoch, loader, len(loader), teacher_model, lm_config_student, 0, wandb, args.alpha, args.temperature, args.supervised_logits)
     
     # ========== 9. 清理分布进程 ==========
     if dist.is_initialized():

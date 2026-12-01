@@ -790,6 +790,8 @@ torchrun --nproc_per_node 1 train_distillation.py
 python train_distillation.py
 ```
 
+Use `python train_distillation.py --supervised_logits` to reduce peak memory. Both models read the full context and project vocabulary logits only at positions with a supervised next token. Full-sequence projection is the default. Mixed-precision rounding can change later weights, so use the same setting when resuming a run.
+
 ### 4' LoRA (Low-Rank Adaptation)
 
 LoRA is a common Parameter-Efficient Fine-Tuning (PEFT) method. Compared with full-parameter fine-tuning, it only updates a small number of newly added parameters while keeping the original model weights unchanged, reducing training cost and making it better suited to vertical-domain adaptation.
