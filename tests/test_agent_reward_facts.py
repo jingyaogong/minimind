@@ -149,6 +149,55 @@ class AgentRewardFactsTest(unittest.TestCase):
             self.assertFalse(agent.validate_gt_in_text(answer, ["16°C"]))
         self.assertEqual(agent.validate_gt_in_text("零下读数为 -4.5 华氏度。", ["-4.50°F"]), {"-4.50°F"})
 
+    def test_clock_targets_compare_calendar_fields_and_whole_minutes(self):
+        target = "2025-03-07 14:30:00"
+        for answer in (target, "2025-03-07T14:30:00.", "现在是2025年3月7日14时30分0秒。",
+                       "2025年03月07日 14:30", "现在是2025年3月7日14点30分。"):
+            self.assertEqual(agent.validate_gt_in_text(answer, [target]), {target}, answer)
+        for answer in ("2025-03-08 14:30:00", "14:30", "2025-03-07", "12025-03-07 14:30:00",
+                       "2025-03-07 14:30:001", "2025-03-07 14:30:00.5", "2025-03-07 14:30:01",
+                       "2025年2月30日14时30分", "2025-03-07 14:30:00+09:00"):
+            self.assertFalse(agent.validate_gt_in_text(answer, [target]), answer)
+        self.assertFalse(agent.validate_gt_in_text("2025年3月7日14时30分。", ["2025-03-07 14:30:01"]))
+
+    def test_clock_targets_retain_explicit_utc_offsets(self):
+        expected = "2025-03-07T14:30:00+08:00"
+        for answer in ("2025-03-07T06:30:00Z", "2025年3月7日14时30分0秒 +0800"):
+            self.assertEqual(agent.validate_gt_in_text(answer, [expected]), {expected}, answer)
+        for answer in ("2025-03-07T14:30:00+09:00", "2025-03-07T14:30:00", "2025-03-07T06:30:00+25:00"):
+            self.assertFalse(agent.validate_gt_in_text(answer, [expected]), answer)
+
+    def test_training_clock_uses_one_fixed_instant_in_the_requested_zone(self):
+        clock = "get_current_time"
+        expected = {
+            "Asia/Shanghai": "2025-03-07 14:30:00", "America/New_York": "2025-03-07 01:30:00",
+            "Europe/London": "2025-03-07 06:30:00", "Asia/Tokyo": "2025-03-07 15:30:00",
+            "Europe/Paris": "2025-03-07 07:30:00", "Australia/Sydney": "2025-03-07 17:30:00",
+            "UTC": "2025-03-07 06:30:00", "Asia/Kathmandu": "2025-03-07 12:15:00",
+            "America/Los_Angeles": "2025-03-06 22:30:00",
+        }
+        for zone, value in expected.items():
+            with self.subTest(zone=zone):
+                self.assertEqual(agent.execute_tool(clock, {"timezone": zone}, {clock}),
+                                 {"datetime": value, "timezone": zone})
+        self.assertEqual(agent.execute_tool(clock, {}, {clock})["datetime"], expected["Asia/Shanghai"])
+        for zone in ("Unknown/City", "", None, 7):
+            with self.subTest(zone=zone):
+                self.assertFalse(agent.CHECK_ARGS[clock]({"timezone": zone}))
+                self.assertIn("error", agent.execute_tool(clock, {"timezone": zone}, {clock}))
+
+    def test_clock_digits_do_not_also_answer_an_independent_arithmetic_question(self):
+        clock = "2025-03-07 07:30:00"
+        targets = [clock, "0"]
+        self.assertEqual(agent.validate_gt_in_text(clock, targets), {clock})
+        self.assertEqual(agent.validate_gt_in_text(f"时间是 {clock}。4853−4853 = 0。", targets), set(targets))
+        self.assertEqual(agent.validate_gt_in_text("2025年3月7日7时30分0秒", targets), {clock})
+        self.assertEqual(agent.validate_gt_in_text("计算结果为0。", targets), {"0"})
+        rewards = agent.calculate_rewards(["What time is it? Also calculate 4853-4853."] * 2,
+                                          [clock, f"{clock}. The difference is 0."], [targets, targets], [[], []],
+                                          1, device="cpu", tool_outcomes_batch=[[], []])
+        self.assertEqual(rewards.tolist(), [1.25, 2.5])
+
     def test_different_cities_can_require_two_calls_of_the_same_tool(self):
         queries = [call("get_current_weather", location=city) for city in ("西安", "成都")]
         answer = "西安16°C、大风，成都18°C、小雨。"

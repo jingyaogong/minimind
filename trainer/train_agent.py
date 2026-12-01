@@ -16,6 +16,8 @@ import torch
 import torch.nn.functional as F
 import torch.distributed as dist
 from contextlib import nullcontext
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from torch import optim
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
@@ -24,6 +26,7 @@ from transformers import AutoTokenizer
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from dataset.lm_dataset import AgentRLDataset
 from scripts.tool_calls import decode_arguments, tool_call_objects, visible_answer
+from trainer.reward_targets import validate_gt_in_text
 from trainer.trainer_utils import Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, SkipBatchSampler, init_model, LMForRewardModel, safe_math_eval, convert_unit, rep_penalty, resolve_dtype
 from trainer.rollout_engine import create_rollout_engine, compute_per_token_logps
 
@@ -43,16 +46,30 @@ TOOLS = [
 
 # ======== 模拟数据 ========
 WEATHER_DATA = {"北京": ("28°C", "晴"), "上海": ("15°C", "多云"), "广州": ("32°C", "闷热"), "深圳": ("30°C", "晴"), "杭州": ("22°C", "阴"), "成都": ("18°C", "小雨"), "武汉": ("25°C", "多云"), "南京": ("20°C", "晴"), "西安": ("16°C", "大风"), "重庆": ("26°C", "阴"), "Tokyo": ("12°C", "晴"), "New York": ("8°C", "多云"), "London": ("5°C", "小雨"), "Paris": ("10°C", "阴"), "Sydney": ("25°C", "晴朗")}
-TIME_DATA = {"Asia/Shanghai": "2025-03-07 14:30:00", "America/New_York": "2025-03-07 01:30:00", "Europe/London": "2025-03-07 06:30:00", "Asia/Tokyo": "2025-03-07 15:30:00", "Europe/Paris": "2025-03-07 07:30:00", "Australia/Sydney": "2025-03-07 17:30:00"}
+TRAINING_TIME = datetime(2025, 3, 7, 6, 30, tzinfo=timezone.utc)
 EXCHANGE_DATA = {("USD", "CNY"): 7.21, ("EUR", "CNY"): 7.85, ("GBP", "CNY"): 9.12, ("JPY", "CNY"): 0.048, ("USD", "EUR"): 0.92, ("USD", "GBP"): 0.79, ("CNY", "JPY"): 20.83, ("AUD", "CNY"): 4.72}
 TRANSLATE_DATA = {("你好世界", "english"): "Hello World", ("Good morning", "chinese"): "早上好", ("今天天气真好", "english"): "The weather is nice today", ("I love programming", "chinese"): "我喜欢编程", ("机器学习很有趣", "english"): "Machine learning is interesting", ("Happy birthday", "chinese"): "生日快乐"}
 
 # ======== 模拟执行 ========
+def clock_zone(args):
+    try:
+        return ZoneInfo(args.get("timezone", "Asia/Shanghai"))
+    except (TypeError, ValueError, ZoneInfoNotFoundError):
+        return None
+
+
+def mock_current_time(args):
+    zone = clock_zone(args)
+    if zone is None:
+        return {"error": "时区无效"}
+    return {"datetime": TRAINING_TIME.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S"), "timezone": zone.key}
+
+
 MOCK_RESULTS = {
     "calculate_math": lambda args: {"result": str(safe_math_eval(args.get("expression", "0")))},
     "unit_converter": lambda args: {"result": round(convert_unit(args["value"], args["from_unit"], args["to_unit"]), 4)},
     "get_current_weather": lambda args: (lambda w: {"city": args.get("location"), "temperature": w[0], "humidity": "65%", "condition": w[1]})(WEATHER_DATA.get(args.get("location"), ("22°C", "晴"))),
-    "get_current_time": lambda args: {"datetime": TIME_DATA.get(args.get("timezone", "Asia/Shanghai"), "2025-03-07 14:30:00"), "timezone": args.get("timezone", "Asia/Shanghai")},
+    "get_current_time": mock_current_time,
     "get_exchange_rate": lambda args: {"from": args.get("from_currency"), "to": args.get("to_currency"), "rate": EXCHANGE_DATA.get((args.get("from_currency"), args.get("to_currency")), 1.0)},
     "translate_text": lambda args: {"translated_text": TRANSLATE_DATA.get((args.get("text"), args.get("target_language")), args.get("text", ""))},
 }
@@ -62,7 +79,7 @@ CHECK_ARGS = {
     "calculate_math": lambda a: bool(a.get("expression")),
     "unit_converter": lambda a: a.get("value") is not None and a.get("from_unit") and a.get("to_unit"),
     "get_current_weather": lambda a: bool(a.get("location")),
-    "get_current_time": lambda a: True,
+    "get_current_time": lambda a: clock_zone(a) is not None,
     "get_exchange_rate": lambda a: bool(a.get("from_currency")) and bool(a.get("to_currency")),
     "translate_text": lambda a: bool(a.get("text")) and bool(a.get("target_language")),
 }
@@ -191,35 +208,6 @@ def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_ge
     return all_completions, all_contexts, all_prompt_ids, all_response_ids, all_response_masks, all_response_old_logps, all_turn_outputs, all_unfinished
 
 # ======== Reward 计算 ========
-_NUMBER = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
-_TEMPERATURE = re.compile(
-    rf"(?<![A-Za-z0-9_.+-])(?P<value>{_NUMBER})\s*"
-    r"(?:(?P<celsius>°\s*C|℃|摄氏度|(?:degrees?\s+)?Celsius)|°\s*F|℉|华氏度|(?:degrees?\s+)?Fahrenheit)"
-    r"(?![A-Za-z0-9_])", re.IGNORECASE,
-)
-
-
-def validate_gt_in_text(text, gt_list):
-    text = str(text).replace("−", "-")
-    tokens = re.findall(rf'(?<![A-Za-z0-9_.]){_NUMBER}(?![A-Za-z0-9_]|\.\d)', text)
-    numbers = [float(token.replace(',', '')) for token in tokens]
-    temperatures = [(float(match["value"].replace(",", "")), bool(match["celsius"]))
-                    for match in _TEMPERATURE.finditer(text)]
-    found = set()
-    for target in gt_list:
-        value = str(target).strip().replace("−", "-")
-        if re.fullmatch(_NUMBER, value):
-            expected = float(value.replace(',', ''))
-            if any(abs(expected - number) < 1e-6 for number in numbers):
-                found.add(target)
-        elif match := _TEMPERATURE.fullmatch(value):
-            expected = float(match["value"].replace(",", ""))
-            if any(unit == bool(match["celsius"]) and abs(expected - number) < 1e-6 for number, unit in temperatures):
-                found.add(target)
-        elif value and value.lower() in text.lower():
-            found.add(target)
-    return found
-
 def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, reward_model=None, device="cuda", turn_outputs_batch=None, unfinished_batch=None, tool_outcomes_batch=None):
     rewards = torch.zeros(len(completions), device=device)
     for idx, response in enumerate(completions):
