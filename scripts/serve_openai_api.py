@@ -13,6 +13,7 @@ import uvicorn
 
 from threading import Thread
 from queue import Queue
+from typing import Optional
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -48,6 +49,10 @@ def init_model(args):
     return model.eval().to(device), tokenizer
 
 
+class StreamOptions(BaseModel):
+    include_usage: bool = False
+
+
 class ChatRequest(BaseModel):
     model: str
     messages: list
@@ -55,6 +60,7 @@ class ChatRequest(BaseModel):
     top_p: float = 0.92
     max_tokens: int = 8192
     stream: bool = True
+    stream_options: Optional[StreamOptions] = None
     tools: list = Field(default_factory=list)
     open_thinking: bool = False
     chat_template_kwargs: dict = None
@@ -77,8 +83,13 @@ class CustomStreamer(TextStreamer):
 
     def on_finalized_text(self, text: str, stream_end: bool = False):
         self.queue.put(text)
-        if stream_end:
-            self.queue.put(None)
+
+
+def token_usage(input_ids, generated_ids):
+    prompt_tokens = input_ids.shape[-1]
+    total_tokens = generated_ids.shape[-1]
+    return {"prompt_tokens": prompt_tokens, "completion_tokens": total_tokens - prompt_tokens,
+            "total_tokens": total_tokens}
 
 
 def parse_response(text):
@@ -103,7 +114,12 @@ def parse_response(text):
     return text.strip(), reasoning_content, tool_calls or None
 
 
-def generate_stream_response(messages, temperature, top_p, max_tokens, tools=None, open_thinking=False):
+def generate_stream_response(messages, temperature, top_p, max_tokens, tools=None, open_thinking=False, include_usage=False):
+    def encode(frame):
+        if include_usage and frame.get("choices"):
+            frame["usage"] = None
+        return json.dumps(frame, ensure_ascii=False)
+
     try:
         new_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools or None, open_thinking=open_thinking)
         inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
@@ -113,7 +129,7 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
 
         def _generate():
             try:
-                model.generate(
+                generated_ids = model.generate(
                     inputs.input_ids,
                     max_new_tokens=max_tokens,
                     do_sample=temperature > 0,
@@ -124,8 +140,11 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
                     eos_token_id=tokenizer.eos_token_id,
                     streamer=streamer
                 )
+                if include_usage:
+                    queue.put({"usage": token_usage(inputs.input_ids, generated_ids)})
             except Exception as e:
                 queue.put({"error": str(e)})
+            finally:
                 queue.put(None)
 
         Thread(target=_generate).start()
@@ -135,12 +154,16 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
         tool_count = 0
         thinking_ended = not bool(open_thinking)
         strip_newlines = False
+        usage = None
 
         while True:
             text = queue.get()
             if text is None:
                 break
             if isinstance(text, dict):
+                if "usage" in text:
+                    usage = text["usage"]
+                    continue
                 yield json.dumps(text, ensure_ascii=False)
                 continue
             pending += text
@@ -163,9 +186,9 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
                         call['index'] = tool_count
                         call['id'] = f"call_{int(time.time())}_{tool_count}"
                         tool_count += 1
-                        yield json.dumps({"choices": [{"delta": {"tool_calls": [call]}}]}, ensure_ascii=False)
+                        yield encode({"choices": [{"delta": {"tool_calls": [call]}}]})
                     else:
-                        yield json.dumps({"choices": [{"delta": {"content": block}}]}, ensure_ascii=False)
+                        yield encode({"choices": [{"delta": {"content": block}}]})
                     in_tool_call = False
                     continue
 
@@ -177,11 +200,11 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
                                  if pending.endswith(marker[:n])), 0)
                     end = len(pending) - keep
                     if end:
-                        yield json.dumps({"choices": [{"delta": {field: pending[:end]}}]}, ensure_ascii=False)
+                        yield encode({"choices": [{"delta": {field: pending[:end]}}]})
                         pending = pending[end:]
                     break
                 if pos:
-                    yield json.dumps({"choices": [{"delta": {field: pending[:pos]}}]}, ensure_ascii=False)
+                    yield encode({"choices": [{"delta": {field: pending[:pos]}}]})
                 pending = pending[pos:]
                 if thinking_ended:
                     in_tool_call = True
@@ -192,8 +215,10 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
 
         if pending:
             field = 'content' if thinking_ended else 'reasoning_content'
-            yield json.dumps({"choices": [{"delta": {field: pending}}]}, ensure_ascii=False)
-        yield json.dumps({"choices": [{"delta": {}, "finish_reason": "tool_calls" if tool_count else "stop"}]}, ensure_ascii=False)
+            yield encode({"choices": [{"delta": {field: pending}}]})
+        yield encode({"choices": [{"delta": {}, "finish_reason": "tool_calls" if tool_count else "stop"}]})
+        if usage is not None:
+            yield encode({"choices": [], "usage": usage})
 
     except Exception as e:
         yield json.dumps({"error": str(e)})
@@ -210,7 +235,8 @@ def chat_completions(request: ChatRequest):
                     top_p=request.top_p,
                     max_tokens=request.max_tokens,
                     tools=request.tools,
-                    open_thinking=request.get_open_thinking()
+                    open_thinking=request.get_open_thinking(),
+                    include_usage=bool(request.stream_options and request.stream_options.include_usage)
                 )),
                 media_type="text/event-stream"
             )
@@ -246,6 +272,7 @@ def chat_completions(request: ChatRequest):
                 "object": "chat.completion",
                 "created": int(time.time()),
                 "model": "minimind",
+                "usage": token_usage(inputs["input_ids"], generated_ids),
                 "choices": [
                     {
                         "index": 0,

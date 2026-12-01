@@ -148,6 +148,8 @@ def chat_api(client, messages, tools, args, stream=True):
     print('🧠: ', end='', flush=True)
     content, tool_calls = "", None
     for chunk in response:
+        if not chunk.choices:  # Optional token usage trailer.
+            continue
         delta = chunk.choices[0].delta
         if delta.content:
             print(delta.content, end="", flush=True)
