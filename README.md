@@ -889,6 +889,8 @@ python eval_toolcall.py --weight full_sft
 🧠: 现在是2026年3月15日17时18分22秒。
 ```
 
+在 `scripts` 目录运行 `python eval_toolcall.py --weight agent --grounding-report weather.json`，可对比同一问题遇到正常返回、模拟天气改变、持续故障、重试恢复时的表现。模型需要按城市、气温和天气状况返回 JSON，评测逐字段核对它实际收到的目标城市回执。自由文本单列格式结果，保留明确标注的字段，并记录更换回执后气温是否跟着改变。出现天气词只能证明文本提及了它。报告含原始对话，可复查矛盾、否定和假设表述。可用 `--grounding-seed` 更换本地采样种子，也可用 `--backend api` 测试兼容服务，API 的采样由服务端控制。
+
 #### 5.2 Adaptive Thinking
 
 `minimind` 将显式思考能力统一到了模板层，这也和当前很多主流大模型的模板设计保持一致：

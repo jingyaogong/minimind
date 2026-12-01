@@ -889,6 +889,8 @@ python eval_toolcall.py --weight full_sft
 🧠: 现在是2026年3月15日17时18分22秒。
 ```
 
+From `scripts`, run `python eval_toolcall.py --weight agent --grounding-report weather.json` to compare the same request across a working service, changed weather, an outage and recovery on retry. Each field in the requested JSON record is checked against tool data received for the requested city. For prose, the report separately records format, explicitly labelled values and whether the temperature mentioned changes with the receipt. Weather terms are literal mentions. The full conversation is available to inspect contradictions, negation and hypothetical statements. Use `--grounding-seed` to change local sampling or `--backend api` to evaluate a compatible service with server-controlled sampling.
+
 #### 5.2 Adaptive Thinking
 
 `minimind` unifies explicit thinking capability at the template level, which is also consistent with the template design of many current mainstream large models:

@@ -5,9 +5,12 @@ import json
 import time
 import random
 import argparse
+import tempfile
 import warnings
 import torch
 from datetime import datetime
+from functools import partial
+from pathlib import Path
 from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from openai import OpenAI
 from scripts.tool_calls import parse_tool_calls, tool_arguments
@@ -78,7 +81,7 @@ def parse_tool_call_from_text(content):
     return tool_calls or None
 
 
-def execute_tool(call, arguments=None, valid_names=None):
+def execute_tool(call, arguments=None, valid_names=None, *, handlers=None):
     name = call.get("name", "") if isinstance(call, dict) else call
     raw_args = call.get("arguments", {}) if isinstance(call, dict) else arguments
     if not isinstance(call, dict) and arguments is None:
@@ -88,7 +91,7 @@ def execute_tool(call, arguments=None, valid_names=None):
     except ValueError as error:
         return {"error": str(error)}
     try:
-        return MOCK_RESULTS[name](args)
+        return (MOCK_RESULTS if handlers is None else handlers)[name](args)
     except Exception as e:
         return {"error": f"工具执行失败: {str(e)[:80]}"}
 
@@ -111,11 +114,11 @@ def generate(model, tokenizer, messages, tools, args):
     return response
 
 
-def chat_api(client, messages, tools, args, stream=True):
+def chat_api(client, messages, tools, args, stream=True, *, max_tokens=8192):
     response = client.chat.completions.create(
         model=args.api_model, messages=messages, tools=tools,
         stream=stream, temperature=args.temperature,
-        max_tokens=8192, top_p=args.top_p
+        max_tokens=max_tokens, top_p=args.top_p
     )
     if not stream:
         choice = response.choices[0]
@@ -155,31 +158,40 @@ def chat_api(client, messages, tools, args, stream=True):
     return content, tool_calls
 
 
-def run_case(prompt, tools, args, model=None, tokenizer=None, client=None):
+def run_case(prompt, tools, args, model=None, tokenizer=None, client=None, *, handlers_for_turn=None, max_turns=None):
     valid_names = {tool["function"]["name"] for tool in tools or []}
     messages = [{"role": "user", "content": prompt}]
-    while True:
+    turns = 0
+    while max_turns is None or turns < max_turns:
+        turns += 1
         if args.backend == 'local':
             content = generate(model, tokenizer, messages, tools, args)
             tool_calls = parse_tool_calls(content)
         else:
-            content, tool_calls = chat_api(client, messages, tools, args, stream=bool(args.stream))
+            limits = {"max_tokens": args.max_new_tokens} if max_turns is not None else {}
+            content, tool_calls = chat_api(client, messages, tools, args, stream=bool(args.stream), **limits)
         if not tool_calls:
-            break
+            return content, messages
         tool_calls = [{
             "id": tc.id if hasattr(tc, 'id') else tc.get("id", ""),
             "name": tc.function.name if hasattr(tc, 'function') else tc["function"]["name"],
             "arguments": tc.function.arguments if hasattr(tc, 'function') else tc["function"]["arguments"]
         } for tc in tool_calls] if args.backend == 'api' else tool_calls
         messages.append({"role": "assistant", "content": content} if args.backend == 'local' else {"role": "assistant", "content": content, "tool_calls": [{"id": tc["id"], "type": "function", "function": {"name": tc["name"], "arguments": tc["arguments"]}} for tc in tool_calls]})
+        if turns == max_turns:
+            return None, messages
+        dispatch = execute_tool
+        if handlers_for_turn is not None:
+            dispatch = partial(execute_tool, handlers=handlers_for_turn(messages))
         for tc in tool_calls:
             name = tc["name"]
             arguments = tc["arguments"]
             print(f'📞 [Tool Calling]: {name} | args={arguments}')
-            result = execute_tool(tc if args.backend == 'local' else name, arguments, valid_names=valid_names)
+            result = dispatch(tc if args.backend == 'local' else name, arguments, valid_names=valid_names)
             status = '❌ [Tool Error]' if 'error' in result else '✅ [Tool Called]'
             print(f'{status}: {json.dumps(result, ensure_ascii=False)}')
             messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)} if args.backend == 'local' else {"role": "tool", "content": json.dumps(result, ensure_ascii=False), "tool_call_id": tc["id"]})
+    return None, messages
 
 
 def main():
@@ -200,11 +212,40 @@ def main():
     parser.add_argument('--api_key', default='sk-123', type=str, help="OpenAI兼容接口的api_key")
     parser.add_argument('--api_model', default='jingyaogong/minimind-3:latest', type=str, help="API请求时使用的模型名称")
     parser.add_argument('--stream', default=1, type=int, help="API模式下是否流式输出（0=否，1=是）")
+    parser.add_argument('--grounding-report', metavar='FILE', help="运行天气工具回执对照评测，将逐题结果写入 JSON")
+    parser.add_argument('--grounding-seed', type=int, default=17, help="回执对照评测的本地采样种子")
     args = parser.parse_args()
 
     model = tokenizer = client = None
     if args.backend == 'local': model, tokenizer = init_model(args)
     else: client = OpenAI(api_key=args.api_key, base_url=args.api_base_url)
+
+    if args.grounding_report:
+        from scripts.tool_grounding import evaluate_weather
+
+        def run_weather(prompt, handlers_for_turn):
+            if args.backend == 'local':
+                setup_seed(args.grounding_seed)
+            return run_case(prompt, get_tools(["get_current_weather"]), args, model, tokenizer, client,
+                            handlers_for_turn=handlers_for_turn, max_turns=3)
+
+        report = evaluate_weather(run_weather)
+        report["settings"] = {"backend": args.backend, "model": args.weight if args.backend == 'local' else args.api_model,
+                              "local_seed": args.grounding_seed if args.backend == 'local' else None,
+                              "temperature": args.temperature, "top_p": args.top_p, "max_new_tokens": args.max_new_tokens,
+                              "max_turns": 3}
+        if args.backend == 'local':
+            report["settings"].update(load_from=args.load_from, hidden_size=args.hidden_size,
+                                      num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe))
+        else:
+            report["settings"]["stream"] = bool(args.stream)
+        path = Path(args.grounding_report)
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            staged = Path(directory) / "report.json"
+            staged.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            staged.replace(path)
+        print(json.dumps(report["summary"], ensure_ascii=False))
+        return
 
     input_mode = int(input('[0] 自动测试\n[1] 手动输入\n'))
 
