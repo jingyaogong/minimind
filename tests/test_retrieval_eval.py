@@ -136,6 +136,49 @@ class RetrievalReportTests(unittest.TestCase):
         score_changed_answers(report, lambda p, c: {"skipped": "no distinct encoding"})
         self.assertEqual(report["summary"]["candidate_preferences"]["ranked"]["scored_pairs"], 0)
 
+    def test_disjoint_pairs_passing_each_order_do_not_pass_the_paired_check(self):
+        original = read_cases(EXAMPLE)[0][:2]
+        swapped = [dict(r, id=r["id"] + "-swap", pair_id="swap", passages=r["passages"][::-1]) for r in original]
+        def answer(messages):
+            prompt = messages[-1]["content"]
+            first = next((line for line in prompt.splitlines() if line.startswith("[")), "")
+            return dict(reply(first[-2:-1]), prompt=prompt)
+        def score(prompt, candidates):
+            first = next(line for line in prompt.splitlines() if line.startswith("["))
+            return {"scores": [{"log_probability": -1 if x in first else -3} for x in candidates]}
+        report = evaluate(original + swapped, 2, answer)
+        score_changed_answers(report, score)
+        summary = report["summary"]
+        self.assertEqual([summary["candidate_preferences"][order]["both_preferred"] for order in ("ranked","reversed")], [1,1])
+        self.assertEqual(summary["paired_orders"], {"eligible_pairs":2, "generated_exact":0, "scored_pairs":2,
+                                                   "preferred":0, "positive_log_odds_shift":0})
+        self.assertEqual(report["candidate_scores"][0]["log_odds_shift"], {"ranked":4, "reversed":-4})
+
+    def test_evidence_shift_with_a_fixed_favourite_and_skipped_or_identical_orders(self):
+        rows = read_cases(EXAMPLE)[0][:2]
+        def answer(messages):
+            prompt = messages[-1]["content"]
+            target = next((line for line in prompt.splitlines() if line.startswith("[green]")), "")
+            return dict(reply(target[-2:-1]), prompt=prompt)
+        def biased(prompt, candidates):
+            target = next(line for line in prompt.splitlines() if line.startswith("[green]"))
+            return {"scores": [{"log_probability": -1}, {"log_probability": -4 if candidates[0] in target else -2}]}
+        report = evaluate(rows, 2, answer)
+        score_changed_answers(report, biased)
+        self.assertEqual(report["summary"]["paired_orders"], {"eligible_pairs":1, "generated_exact":1, "scored_pairs":1,
+                                                             "preferred":0, "positive_log_odds_shift":1})
+        self.assertEqual(report["candidate_scores"][0]["log_odds_shift"], {"ranked":2, "reversed":2})
+        def rank_only(prompt, candidates):
+            return biased(prompt,candidates) if prompt.index("[green]") < prompt.index("[lake]") else {"skipped":"context"}
+        score_changed_answers(report, rank_only)
+        self.assertEqual(report["summary"]["paired_orders"]["scored_pairs"], 0)
+        self.assertEqual(report["summary"]["paired_orders"]["generated_exact"], 1)
+        self.assertEqual(set(report["candidate_scores"][0]["log_odds_shift"]), {"ranked"})
+        short = evaluate(rows, 1, answer)
+        score_changed_answers(short, biased)
+        self.assertEqual(short["summary"]["paired_orders"]["eligible_pairs"], 0)
+        self.assertEqual(short["summary"]["candidate_preferences"]["ranked"]["scored_pairs"], 1)
+
 
 class RetrievalGenerationTests(unittest.TestCase):
     @classmethod

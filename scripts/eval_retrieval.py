@@ -249,21 +249,34 @@ def score_changed_answers(report, score):
             pairs.setdefault(row["pair_id"], []).append(row)
     details = []
     counts = {mode: {"scored_pairs": 0, "both_preferred": 0} for mode in ("ranked", "reversed")}
+    paired_orders = {"eligible_pairs": 0, "generated_exact": 0, "scored_pairs": 0,
+                     "preferred": 0, "positive_log_odds_shift": 0}
     for pair_id, rows in pairs.items():
         if len(rows) != 2:
             continue
         candidates = [row["answers"][0] for row in rows]
         entry = {"pair_id": pair_id, "case_ids": [row["id"] for row in rows], "candidates": candidates}
+        margins = {}
         for mode in counts:
             worlds = [score(row["runs"][mode]["prompt"], candidates) for row in rows]
             entry[mode] = worlds
             if all("scores" in world for world in worlds):
                 counts[mode]["scored_pairs"] += 1
-                preferred = [world["scores"][i]["log_probability"] > world["scores"][1-i]["log_probability"]
-                             for i, world in enumerate(worlds)]
-                counts[mode]["both_preferred"] += all(preferred)
+                # Gold is candidate A in the first fact assignment and B in the second.
+                margins[mode] = [world["scores"][i]["log_probability"] - world["scores"][1-i]["log_probability"]
+                                 for i, world in enumerate(worlds)]
+                counts[mode]["both_preferred"] += min(margins[mode]) > 0
+        entry["log_odds_shift"] = {mode: sum(values) for mode, values in margins.items()}
+        if all(row["runs"]["ranked"]["source_ids"] != row["runs"]["reversed"]["source_ids"] for row in rows):
+            paired_orders["eligible_pairs"] += 1
+            paired_orders["generated_exact"] += all(row["runs"][mode]["exact_answer"] for row in rows for mode in counts)
+            if len(margins) == 2:
+                paired_orders["scored_pairs"] += 1
+                paired_orders["preferred"] += all(min(values) > 0 for values in margins.values())
+                paired_orders["positive_log_odds_shift"] += all(shift > 0 for shift in entry["log_odds_shift"].values())
         details.append(entry)
     report["summary"]["candidate_preferences"] = counts
+    report["summary"]["paired_orders"] = paired_orders
     report["candidate_scores"] = details
 
 
