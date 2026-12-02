@@ -38,23 +38,44 @@ def post_processing_chat(prompt_content, empty_think_ratio=0.2, remove_empty_thi
     return prompt_content
 
 class PretrainDataset(Dataset):
-    def __init__(self, data_path, tokenizer, max_length=512):
+    def __init__(self, data_path, tokenizer, max_length=512, rotate_windows=False):
         super().__init__()
         if max_length < 2:
             raise ValueError("Pretraining requires at least two tokens for a next-token target")
         self.tokenizer = tokenizer
         self.max_length = max_length
+        self.rotate_windows = rotate_windows
+        self.epoch = 0
         self.samples = load_dataset('json', data_files=data_path, split='train')
 
     def __len__(self):
         return len(self.samples)
 
+    def set_epoch(self, epoch):
+        if epoch < 0:
+            raise ValueError("Pretraining epoch must be nonnegative")
+        self.epoch = epoch
+
     def __getitem__(self, index):
-        sample = self.samples[index]
-        tokens = self.tokenizer(str(sample['text']), add_special_tokens=False, max_length=self.max_length - 1, truncation=True).input_ids
+        text = str(self.samples[index]['text'])
+        rotate = self.rotate_windows and self.epoch > 0
+        if rotate:
+            tokens = self.tokenizer(text, add_special_tokens=False).input_ids
+        else:
+            tokens = self.tokenizer(text, add_special_tokens=False, max_length=self.max_length - 1, truncation=True).input_ids
         tokens = [self.tokenizer.bos_token_id] + tokens + [self.tokenizer.eos_token_id]
-        # Crop the document and its boundary markers together.
-        tokens = tokens[-self.max_length:] if self.tokenizer.truncation_side == 'left' else tokens[:self.max_length]
+        last = max(0, len(tokens) - self.max_length)
+        start = 0
+        if rotate and last:
+            # Visit both ends first. A stride of width - 1 preserves the preceding context token at each join.
+            stride = self.max_length - 1
+            windows = 1 + (last + stride - 1) // stride
+            slot = self.epoch % windows
+            if slot:
+                start = last if slot == 1 else (slot - 1) * stride
+        if self.tokenizer.truncation_side == 'left':
+            start = last - start
+        tokens = tokens[start:start + self.max_length]
         input_ids = tokens + [self.tokenizer.pad_token_id] * (self.max_length - len(tokens))
         input_ids = torch.tensor(input_ids, dtype=torch.long)
         labels = input_ids.clone()

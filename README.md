@@ -355,6 +355,8 @@ python train_full_sft.py --from_resume 1
 cd trainer && python train_pretrain.py
 ```
 
+多轮预训练可加 `--rotate_windows`。长文档第一轮从分词器默认保留的一侧取窗口，第二轮取另一端，之后依次覆盖中间，每轮仍取一个窗口。窗口遍历完毕后重新循环。从第二轮起，此选项需要对完整文档分词。断点续训时请沿用相同的选项。
+
 > 训练后，将得到 `out/pretrain_*.pth` 作为输出权重（其中 `*` 为模型 dimension，默认为 `768`）
 
 #### 2.2 指令微调（必须）

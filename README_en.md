@@ -354,6 +354,8 @@ python train_full_sft.py --from_resume 1
 cd trainer && python train_pretrain.py
 ```
 
+For multi-epoch pretraining, `--rotate_windows` takes one window per document per epoch. For a long document, it starts on the side kept by the tokenizer, visits the opposite end in the second epoch, then covers the interior before repeating. From the second epoch onward, this option tokenizes each full document. Use the same setting when resuming a run.
+
 > After training, `out/pretrain_*.pth` will be produced as output weights (where `*` is the model dimension, default `768`)
 
 #### 2.2 Instruction Fine-tuning (Required)
