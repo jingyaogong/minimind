@@ -386,6 +386,8 @@ Give two rows the same `pair_id` to test a change in facts while keeping the que
 
 Use the same `query_pair_id` on two distinct questions about identical ranked passages to change the requested entity or field. Give them disjoint accepted answers and annotate the sources required by each question. Under `changed_queries.paired_orders`, both cases must have complete evidence and two distinct passage orders. The report counts pairs with four exact generations, four correct candidate preferences, and a positive shift toward the correct candidate in both orders. A row can participate in both a fact pair and a query pair. The `repeated_answers` counts distinguish pairs with four completed generations, pairs repeating the same nonempty non-abstention in each order despite the question change, and pairs abstaining all four times.
 
+Add `--retrieval_citations` to evaluate a JSON response such as `{"sources":["green"],"answer":"2"}`. Source order is immaterial. The cited IDs must exactly match one annotated sufficient set and all must have been shown. The report retains the raw output and counts correct answers with incorrect sources, correct answers with exact sources, unseen IDs, and abstentions with an empty list when evidence is incomplete. The query and fact pair metrics include four generations with both answer and sources correct. Candidate short-answer likelihoods are available in plain short-answer mode.
+
 <details>
 <summary>Note: Other Information</summary>
 

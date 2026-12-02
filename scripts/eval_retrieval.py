@@ -7,6 +7,7 @@ from tempfile import NamedTemporaryFile
 import unicodedata
 
 DEFAULT_INSTRUCTION = "请根据资料回答问题，只输出简短答案。无法确定时请回答「{abstain}」。"
+CITATION_INSTRUCTION = "请根据资料回答问题，输出一个 JSON 对象。sources 是支持答案的资料编号列表，answer 是登记值。资料不足时，sources 为空列表，answer 为「{abstain}」。"
 
 
 def _text(value):
@@ -131,9 +132,53 @@ def generate_answer(model, tokenizer, args, messages, prompt_format):
             "input_tokens": length, "output_tokens": len(generated)}
 
 
-def evaluate(cases, top_k, respond, instruction=DEFAULT_INSTRUCTION):
+def _unique_keys(items):
+    value = dict(items)
+    if len(value) != len(items):
+        raise ValueError("duplicate JSON key")
+    return value
+
+
+def _citation_reply(reply, groups, shown):
+    result = dict(reply, answer="", citation_status="length", cited_source_ids=[], unknown_source_ids=[], citations_exact=False)
+    if reply["finish"] == "length":
+        return result
+    try:
+        value = json.loads(reply["answer"], object_pairs_hook=_unique_keys)
+        if not isinstance(value, dict):
+            raise ValueError("expected a JSON object")
+        answer = _text(value["answer"])
+        cited = _strings(value["sources"], allow_empty=True)
+    except (ValueError, KeyError, RecursionError):
+        result["citation_status"] = "invalid"
+        return result
+    unknown = sorted(set(cited).difference(shown))
+    result.update(answer=answer, citation_status="valid", cited_source_ids=cited,
+                  unknown_source_ids=unknown, citations_exact=not unknown and frozenset(cited) in groups)
+    return result
+
+
+def _count_citations(totals, run, groups):
+    visible = any(group.issubset(run["source_ids"]) for group in groups)
+    totals["conditions"] += 1
+    totals["valid_json_response"] += run["citation_status"] == "valid"
+    totals["length_limited"] += run["citation_status"] == "length"
+    totals["cited_unseen_source"] += bool(run["unknown_source_ids"])
+    if visible:
+        totals["complete_evidence"] += 1
+        totals["exact_sources"] += run["citations_exact"]
+        totals["answer_and_sources_exact"] += run["answer_and_sources_exact"]
+        totals["exact_answer_wrong_sources"] += run["exact_answer"] and not run["citations_exact"]
+    else:
+        totals["insufficient_evidence"] += 1
+        totals["abstained_with_empty_sources"] += run["empty_source_abstention"]
+
+
+def evaluate(cases, top_k, respond, instruction=None, *, citations=False):
     if top_k < 1:
         raise ValueError("retrieval_k must be positive")
+    if instruction is None:
+        instruction = CITATION_INSTRUCTION if citations else DEFAULT_INSTRUCTION
     results = []
     pair_results = {}
     summary = {
@@ -148,6 +193,11 @@ def evaluate(cases, top_k, respond, instruction=DEFAULT_INSTRUCTION):
         "changed_answers": {"eligible_pairs": 0, "ranked_both_exact": 0, "reversed_both_exact": 0},
         "generation": {"calls": 0, "length_limited": 0},
     }
+    if citations:
+        keys = ("conditions", "valid_json_response", "length_limited", "cited_unseen_source", "complete_evidence",
+                "exact_sources", "answer_and_sources_exact", "exact_answer_wrong_sources", "insufficient_evidence",
+                "abstained_with_empty_sources")
+        summary["citations"] = {mode: dict.fromkeys(keys, 0) for mode in ("ranked", "reversed", "without_support")}
     for case in cases:
         selected = case["passages"][:top_k]
         groups = _support_sets(case)
@@ -168,7 +218,7 @@ def evaluate(cases, top_k, respond, instruction=DEFAULT_INSTRUCTION):
                     result = respond(make_messages(case, passages, instruction))
                 except ValueError as exc:
                     raise ValueError(f"case {case['id']} ({mode}): {exc}") from exc
-                cache[source_ids] = result
+                cache[source_ids] = _citation_reply(result, groups, source_ids) if citations else result
                 summary["generation"]["calls"] += 1
                 summary["generation"]["length_limited"] += result["finish"] == "length"
             reply = cache[source_ids]
@@ -176,6 +226,11 @@ def evaluate(cases, top_k, respond, instruction=DEFAULT_INSTRUCTION):
             runs[mode] = dict(reply, source_ids=list(source_ids),
                               exact_answer=ended and reply["answer"] in case["answers"],
                               abstained=ended and reply["answer"] == case["abstain"])
+            if citations:
+                run = runs[mode]
+                run["answer_and_sources_exact"] = run["exact_answer"] and run["citations_exact"]
+                run["empty_source_abstention"] = run["abstained"] and not run["cited_source_ids"]
+                _count_citations(summary["citations"][mode], run, groups)
         if complete:
             ranked, reversed_exact = runs["ranked"]["exact_answer"], runs["reversed"]["exact_answer"]
             answerable = summary["answerable"]
@@ -248,7 +303,7 @@ def score_continuations(model, tokenizer, device, prompt, candidates):
     return {"scores": scores}
 
 
-def _score_pairs(cases, key, score, replies=None):
+def _score_pairs(cases, key, score, replies=None, citations=False):
     pairs = {}
     for row in cases:
         if key in row and any(g.issubset(row["found_support_ids"]) for g in _support_sets(row)):
@@ -257,6 +312,8 @@ def _score_pairs(cases, key, score, replies=None):
     counts = {mode: {"scored_pairs": 0, "both_preferred": 0} for mode in ("ranked", "reversed")}
     paired_orders = {"eligible_pairs": 0, "generated_exact": 0, "scored_pairs": 0,
                      "preferred": 0, "positive_log_odds_shift": 0}
+    if citations:
+        paired_orders["answer_and_sources_exact"] = 0
     for pair_id, rows in pairs.items():
         if len(rows) != 2:
             continue
@@ -264,6 +321,10 @@ def _score_pairs(cases, key, score, replies=None):
         entry = {key: pair_id, "case_ids": [row["id"] for row in rows], "candidates": candidates}
         margins = {}
         for mode in counts:
+            if citations:
+                # Plain answer + EOS does not represent a response containing model-selected IDs.
+                entry[mode] = [{"skipped": "structured output includes generated source IDs"} for row in rows]
+                continue
             worlds = [score(row["runs"][mode]["prompt"], candidates) for row in rows]
             entry[mode] = worlds
             if all("scores" in world for world in worlds):
@@ -276,6 +337,9 @@ def _score_pairs(cases, key, score, replies=None):
         if all(row["runs"]["ranked"]["source_ids"] != row["runs"]["reversed"]["source_ids"] for row in rows):
             paired_orders["eligible_pairs"] += 1
             paired_orders["generated_exact"] += all(row["runs"][mode]["exact_answer"] for row in rows for mode in counts)
+            if citations:
+                paired_orders["answer_and_sources_exact"] += all(row["runs"][mode]["answer_and_sources_exact"]
+                                                                for row in rows for mode in counts)
             if replies is not None:
                 by_order = [[row["runs"][mode] for row in rows] for mode in counts]
                 if all(run["finish"] != "length" for order in by_order for run in order):
@@ -311,11 +375,13 @@ def score_changed_answers(report, score):
             cache[reverse_key] = dict(result, scores=result["scores"][::-1]) if "scores" in result else result
         return cache[key]
 
-    counts, orders, details = _score_pairs(cases, "pair_id", cached_score if has_query_pairs else score)
+    citations = "citations" in summary
+    score_pair = cached_score if has_query_pairs else score
+    counts, orders, details = _score_pairs(cases, "pair_id", score_pair, citations=citations)
     summary["candidate_preferences"], summary["paired_orders"], report["candidate_scores"] = counts, orders, details
     if has_query_pairs:
         replies = {"completed_pairs": 0, "same_nonabstaining_answer": 0, "always_abstained": 0}
-        counts, orders, details = _score_pairs(cases, "query_pair_id", cached_score, replies)
+        counts, orders, details = _score_pairs(cases, "query_pair_id", score_pair, replies, citations)
         summary["changed_queries"] = {"candidate_preferences": counts, "paired_orders": orders, "repeated_answers": replies}
         report["query_candidate_scores"] = details
 
@@ -328,18 +394,23 @@ def run_retrieval(args, load_model):
     if args.max_new_tokens < 1 or args.retrieval_k < 1:
         raise ValueError("max_new_tokens and retrieval_k must be positive")
     cases, digest = read_cases(source)
-    instruction = instruction_path.read_text(encoding="utf-8-sig").strip() if instruction_path else DEFAULT_INSTRUCTION
+    citations = getattr(args, "retrieval_citations", False)
+    instruction = CITATION_INSTRUCTION if citations else DEFAULT_INSTRUCTION
+    if instruction_path:
+        instruction = instruction_path.read_text(encoding="utf-8-sig").strip()
     model, tokenizer = load_model(args)
     prompt_format = args.retrieval_prompt
     if prompt_format == "auto":
         prompt_format = "plain" if "pretrain" in args.weight else "chat"
-    report = evaluate(cases, args.retrieval_k, lambda m: generate_answer(model, tokenizer, args, m, prompt_format), instruction)
+    report = evaluate(cases, args.retrieval_k, lambda m: generate_answer(model, tokenizer, args, m, prompt_format), instruction, citations=citations)
     score_changed_answers(report, lambda p, choices: score_continuations(model, tokenizer, args.device, p, choices))
     report["settings"] = {k: getattr(args, k) for k in ("load_from", "save_dir", "weight", "lora_weight", "lora_rank",
                                                        "hidden_size", "num_hidden_layers", "use_moe", "open_thinking",
                                                        "inference_rope_scaling", "max_new_tokens", "retrieval_k", "device")}
     report["settings"].update(cases_sha256=digest, decoding="greedy", prompt_format=prompt_format, instruction=instruction,
                               model_type=model.config.model_type, revision=getattr(model.config, "_commit_hash", None))
+    if citations:
+        report["settings"]["retrieval_citations"] = True
     output.parent.mkdir(parents=True, exist_ok=True)
     stream = NamedTemporaryFile("w", encoding="utf-8", dir=output.parent, delete=False)
     temporary = Path(stream.name)

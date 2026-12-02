@@ -268,6 +268,70 @@ class RetrievalReportTests(unittest.TestCase):
                 read_cases(path)
 
 
+    def test_citations_match_one_visible_sufficient_set_and_keep_value_separate(self):
+        row = {"id":"rota", "question":"Which shift?", "answers":["晚班"], "abstain":"未提供",
+               "support_sets":[["notice"],["team","hours"]], "passages":[{"id":i,"text":i} for i in ("hours","team","spare")]}
+        def run(cited):
+            def answer(messages):
+                self.assertIn("sources", messages[0]["content"])
+                self.assertIn("未提供", messages[0]["content"])
+                text = json.dumps({"answer":"晚班","sources":cited}, ensure_ascii=False)
+                return dict(reply(text), prompt=messages[-1]["content"])
+            return evaluate([row], 3, answer, citations=True)
+        good = run(["team","hours"])
+        ranked = good["cases"][0]["runs"]["ranked"]
+        self.assertEqual(ranked["answer"], "晚班")
+        self.assertEqual(ranked["cited_source_ids"], ["team","hours"])
+        self.assertTrue(ranked["answer_and_sources_exact"])
+        self.assertIn("sources",ranked["raw"])
+        self.assertEqual(good["summary"]["citations"]["without_support"]["cited_unseen_source"], 1)
+        for ids,unknown in ((["notice"],["notice"]), (["hours"],[]), (["team","hours","spare"],[]), ([],[])):
+            with self.subTest(ids=ids):
+                partial = run(ids)
+                got = partial["cases"][0]["runs"]["ranked"]
+                self.assertTrue(got["exact_answer"])
+                self.assertFalse(got["citations_exact"])
+                self.assertEqual(got["unknown_source_ids"],unknown)
+                self.assertEqual(partial["summary"]["citations"]["ranked"]["exact_answer_wrong_sources"],1)
+
+    def test_structured_abstention_requires_valid_finished_json_and_empty_sources(self):
+        row = {"id":"missing", "question":"Which shift?", "answers":["晚班"], "abstain":"资料不足",
+               "support_ids":["rota"],"passages":[{"id":"other","text":"Other site"}]}
+        for raw,finish,status,counts in (
+            ('{"answer":"资料不足","sources":[]}', "eos", "valid", (1,1)),
+            ('{"answer":"资料不足","sources":["other"]}', "eos", "valid", (1,0)),
+            ('{"answer":"资料不足","sources":[]}', "length", "length", (0,0)),
+            ('{"answer":"资料不足","sources":"other"}', "eos", "invalid", (0,0)),
+            ('{"answer":"资料不足","sources":["other","other"]}', "eos", "invalid", (0,0)),
+            ('{"answer":"x","answer":"资料不足","sources":[]}', "eos", "invalid", (0,0)),
+            ('{"answer":"资料不足","sources":[]} more', "eos", "invalid", (0,0)),
+            ('[]', "eos", "invalid", (0,0)),
+        ):
+            with self.subTest(raw=raw,finish=finish):
+                report=evaluate([row],2,lambda m:reply(raw,finish),citations=True)
+                out=report["cases"][0]["runs"]["ranked"]
+                self.assertEqual(out["citation_status"],status)
+                self.assertEqual((out["abstained"],out["empty_source_abstention"]),counts)
+                self.assertEqual(report["summary"]["citations"]["ranked"]["abstained_with_empty_sources"],counts[1])
+        self.assertNotIn("citations",evaluate([row],2,lambda m:reply("资料不足"))["summary"])
+
+    def test_cited_pairs_require_correct_answer_and_sources_in_all_four_generations(self):
+        def answer(messages):
+            prompt=messages[-1]["content"]
+            wanted="[lake]" if "问题：镜湖馆" in prompt else "[green]"
+            value=next((line[-2] for line in prompt.splitlines() if line.startswith(wanted)),None)
+            structured={"sources":["green"],"answer":value} if value else {"sources":[],"answer":"资料不足"}
+            return dict(reply(json.dumps(structured,ensure_ascii=False)),prompt=prompt)
+        report=evaluate(self.query_fixture(),2,answer,citations=True)
+        scorer=Mock(side_effect=AssertionError("short-answer probability cannot score a cited answer"))
+        score_changed_answers(report,scorer)
+        scorer.assert_not_called()
+        q=report["summary"]["changed_queries"]["paired_orders"]
+        self.assertEqual((q["eligible_pairs"],q["generated_exact"],q["answer_and_sources_exact"],q["scored_pairs"]),(2,2,0,0))
+        self.assertEqual(report["summary"]["paired_orders"]["answer_and_sources_exact"],1)
+        self.assertEqual(report["summary"]["citations"]["without_support"]["abstained_with_empty_sources"],4)
+
+
 class RetrievalGenerationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
