@@ -356,6 +356,14 @@ cd trainer && python train_pretrain.py
 
 For multi-epoch pretraining, `--rotate_windows` takes one window per document per epoch. For a long document, it starts on the side kept by the tokenizer, visits the opposite end in the second epoch, then covers the interior before repeating. From the second epoch onward, this option tokenizes each full document. Use the same setting when resuming a run.
 
+From the repository root, check for premature stopping on held-out documents. Each JSONL row should contain one complete document in its `text` field.
+
+```bash
+python scripts/eval_pretrain_boundaries.py --data_path held-out.jsonl --weight_path out/pretrain_768.pth --prefix_lengths 128 339 347 --horizon 16
+```
+
+Each prefix length includes BOS. A document contributes to that group when at least 16 genuine continuation tokens remain. The report counts greedy early endings and scores the true continuation. Complete prompts up to `--end_max_tokens` also contribute to the natural EOS loss. The limit defaults to the longest requested prefix. Rows containing embedded BOS, EOS or PAD are counted as skipped.
+
 > After training, `out/pretrain_*.pth` will be produced as output weights (where `*` is the model dimension, default `768`)
 
 #### 2.2 Instruction Fine-tuning (Required)

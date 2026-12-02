@@ -357,6 +357,14 @@ cd trainer && python train_pretrain.py
 
 多轮预训练可加 `--rotate_windows`。长文档第一轮从分词器默认保留的一侧取窗口，第二轮取另一端，之后依次覆盖中间，每轮仍取一个窗口。窗口遍历完毕后重新循环。从第二轮起，此选项需要对完整文档分词。断点续训时请沿用相同的选项。
 
+从仓库根目录运行以下命令，可用独立留出的完整文档检查权重是否提前结束。JSONL 每行的 `text` 字段应是一篇原文。
+
+```bash
+python scripts/eval_pretrain_boundaries.py --data_path held-out.jsonl --weight_path out/pretrain_768.pth --prefix_lengths 128 339 347 --horizon 16
+```
+
+每个前文长度都含 BOS。原文至少还有 16 个正文词元时才计入该组，报告同时给出贪心生成提前结束的篇数和真实续词的平均损失。完整前文不超过 `--end_max_tokens` 的文档另计真实结尾的 EOS 损失，该上限默认取最长的指定前文。正文含 BOS、EOS 或 PAD 的行单独计入跳过数。
+
 > 训练后，将得到 `out/pretrain_*.pth` 作为输出权重（其中 `*` 为模型 dimension，默认为 `768`）
 
 #### 2.2 指令微调（必须）
