@@ -248,7 +248,7 @@ def score_continuations(model, tokenizer, device, prompt, candidates):
     return {"scores": scores}
 
 
-def _score_pairs(cases, key, score):
+def _score_pairs(cases, key, score, replies=None):
     pairs = {}
     for row in cases:
         if key in row and any(g.issubset(row["found_support_ids"]) for g in _support_sets(row)):
@@ -276,6 +276,15 @@ def _score_pairs(cases, key, score):
         if all(row["runs"]["ranked"]["source_ids"] != row["runs"]["reversed"]["source_ids"] for row in rows):
             paired_orders["eligible_pairs"] += 1
             paired_orders["generated_exact"] += all(row["runs"][mode]["exact_answer"] for row in rows for mode in counts)
+            if replies is not None:
+                by_order = [[row["runs"][mode] for row in rows] for mode in counts]
+                if all(run["finish"] != "length" for order in by_order for run in order):
+                    replies["completed_pairs"] += 1
+                    replies["always_abstained"] += all(run["abstained"] for order in by_order for run in order)
+                    replies["same_nonabstaining_answer"] += all(
+                        a["answer"] == b["answer"] and bool(a["answer"]) and not a["abstained"] and not b["abstained"]
+                        for a, b in by_order
+                    )
             if len(margins) == 2:
                 paired_orders["scored_pairs"] += 1
                 paired_orders["preferred"] += all(min(values) > 0 for values in margins.values())
@@ -305,8 +314,9 @@ def score_changed_answers(report, score):
     counts, orders, details = _score_pairs(cases, "pair_id", cached_score if has_query_pairs else score)
     summary["candidate_preferences"], summary["paired_orders"], report["candidate_scores"] = counts, orders, details
     if has_query_pairs:
-        counts, orders, details = _score_pairs(cases, "query_pair_id", cached_score)
-        summary["changed_queries"] = {"candidate_preferences": counts, "paired_orders": orders}
+        replies = {"completed_pairs": 0, "same_nonabstaining_answer": 0, "always_abstained": 0}
+        counts, orders, details = _score_pairs(cases, "query_pair_id", cached_score, replies)
+        summary["changed_queries"] = {"candidate_preferences": counts, "paired_orders": orders, "repeated_answers": replies}
         report["query_candidate_scores"] = details
 
 

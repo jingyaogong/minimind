@@ -232,6 +232,26 @@ class RetrievalReportTests(unittest.TestCase):
         self.assertEqual(short["summary"]["changed_queries"]["paired_orders"]["eligible_pairs"], 0)
         self.assertEqual(short["query_candidate_scores"], [])
 
+    def test_repeated_query_answers_require_four_completed_outputs(self):
+        rows = self.query_fixture()[:2]
+        scorer = lambda p, c: {"skipped": "no score"}
+        for answer, finish, expected in (("2", "eos", (1, 1, 0)), ("资料不足", "eos", (1, 0, 1)),
+                                         ("", "eos", (1, 0, 0)), ("2", "length", (0, 0, 0))):
+            with self.subTest(answer=answer, finish=finish):
+                report = evaluate(rows, 2, lambda m: dict(reply(answer, finish), prompt=m[-1]["content"]))
+                score_changed_answers(report, scorer)
+                summary = report["summary"]["changed_queries"]
+                self.assertEqual(summary["paired_orders"]["scored_pairs"], 0)
+                self.assertEqual(summary["repeated_answers"], dict(zip(
+                    ("completed_pairs", "same_nonabstaining_answer", "always_abstained"), expected)))
+        def mixed(messages):
+            prompt = messages[-1]["content"]
+            truncated = "问题：镜湖馆" in prompt and "[lake]" in prompt and "[green]" in prompt and prompt.index("[lake]") < prompt.index("[green]")
+            return dict(reply("2", "length" if truncated else "eos"), prompt=prompt)
+        report = evaluate(rows, 2, mixed)
+        score_changed_answers(report, scorer)
+        self.assertEqual(report["summary"]["changed_queries"]["repeated_answers"]["completed_pairs"], 0)
+
     def test_query_pairs_reject_changed_evidence_and_overlapping_answers(self):
         one, two = self.query_fixture()[:2]
         one, two = ({k:v for k,v in row.items() if k != "pair_id"} for row in (one,two))
