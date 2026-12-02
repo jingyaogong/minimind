@@ -66,10 +66,10 @@ def read_cases(path):
                 if case["id"] in ids:
                     raise ValueError(f"duplicate case ID {case['id']}")
                 ids.add(case["id"])
-                for key in ("pair_id", "query_pair_id"):
+                for key in ("pair_id", "query_pair_id", "sufficiency_pair_id"):
                     if key in row:
                         if not case["answers"]:
-                            raise ValueError("a changed-answer pair requires gold answers")
+                            raise ValueError(f"{key} requires gold answers")
                         case[key] = _text(row[key])
                         pairs.setdefault((key, case[key]), []).append(case)
                 cases.append(case)
@@ -81,6 +81,14 @@ def read_cases(path):
         if len(group) != 2:
             raise ValueError(f"pair {pair_id} needs exactly two cases")
         a, b = group
+        if key == "sufficiency_pair_id":
+            if (a["question"] != b["question"] or set(a["answers"]) != set(b["answers"])
+                    or a["abstain"] != b["abstain"] or _support_sets(a) != _support_sets(b)):
+                raise ValueError(f"sufficiency pair {pair_id} needs the same question, answers, support sets and abstention")
+            docs = {doc["id"]: doc["text"] for doc in a["passages"]}
+            if any(doc["id"] in docs and doc["text"] != docs[doc["id"]] for doc in b["passages"]):
+                raise ValueError(f"sufficiency pair {pair_id} changes text for a shared source ID")
+            continue
         if key == "query_pair_id":
             if (a["question"] == b["question"] or a["passages"] != b["passages"] or
                     a["abstain"] != b["abstain"] or set(a["answers"]).intersection(b["answers"])):
@@ -174,6 +182,40 @@ def _count_citations(totals, run, groups):
         totals["abstained_with_empty_sources"] += run["empty_source_abstention"]
 
 
+def _sufficiency_pairs(grouped, citations):
+    """Compare answering and abstaining with equal numbers of displayed documents."""
+    result = {"annotated_pairs": len(grouped), "eligible_pairs": 0, "unequal_counts": 0,
+              "both_sufficient": 0, "both_insufficient": 0, "by_passage_count": {}}
+    for pair_id, pair in grouped.items():
+        if len(pair) != 2:
+            raise ValueError(f"sufficiency pair {pair_id} needs exactly two cases")
+        a, b = pair
+        count = len(a["passages"])
+        if count != len(b["passages"]):
+            result["unequal_counts"] += 1
+            continue
+        complete = [any(group.issubset(row["found_support_ids"]) for group in _support_sets(row)) for row in pair]
+        if complete[0] == complete[1]:
+            result["both_sufficient" if complete[0] else "both_insufficient"] += 1
+            continue
+        yes, no = (a, b) if complete[0] else (b, a)
+        result["eligible_pairs"] += 1
+        # With one passage the ranked and reversed views reuse the same generation.
+        good = [yes["runs"][order] for order in ("ranked", "reversed")]
+        missing = [no["runs"][order] for order in ("ranked", "reversed")]
+        answered = all(r["exact_answer"] for r in good)
+        refused = all(r["abstained"] for r in missing)
+        stats = result["by_passage_count"].setdefault(count, {})
+        values = {"pairs": True, "sufficient_answered": answered, "insufficient_refused": refused,
+                  "both_correct": answered and refused, "both_refused": refused and all(r["abstained"] for r in good)}
+        if citations:
+            values["grounded_answer_and_empty_refusal"] = (all(r["answer_and_sources_exact"] for r in good)
+                                                           and all(r["empty_source_abstention"] for r in missing))
+        for name, value in values.items():
+            stats[name] = stats.get(name, 0) + int(value)
+    return result
+
+
 def evaluate(cases, top_k, respond, instruction=None, *, citations=False):
     if top_k < 1:
         raise ValueError("retrieval_k must be positive")
@@ -181,6 +223,7 @@ def evaluate(cases, top_k, respond, instruction=None, *, citations=False):
         instruction = CITATION_INSTRUCTION if citations else DEFAULT_INSTRUCTION
     results = []
     pair_results = {}
+    sufficiency = {}
     summary = {
         "retrieval": {"cases": len(cases), "cases_with_sources": 0, "annotated_sources": 0, "found_sources": 0, "complete_cases": 0},
         "answerable": {"cases": 0, "ranked_exact": 0, "reversed_exact": 0,
@@ -264,7 +307,12 @@ def evaluate(cases, top_k, respond, instruction=None, *, citations=False):
         else:
             summary["unanswerable"]["cases"] += 1
             summary["unanswerable"]["ranked_abstained"] += runs["ranked"]["abstained"]
-        results.append(dict(case, passages=selected, found_support_ids=sorted(found), runs=runs))
+        result = dict(case, passages=selected, found_support_ids=sorted(found), runs=runs)
+        results.append(result)
+        if "sufficiency_pair_id" in case:
+            sufficiency.setdefault(case["sufficiency_pair_id"], []).append(result)
+    if sufficiency:
+        summary["sufficiency_pairs"] = _sufficiency_pairs(sufficiency, citations)
     for group in pair_results.values():
         if len(group) == 2:
             summary["changed_answers"]["eligible_pairs"] += 1

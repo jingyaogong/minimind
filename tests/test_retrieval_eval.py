@@ -332,6 +332,64 @@ class RetrievalReportTests(unittest.TestCase):
         self.assertEqual(report["summary"]["citations"]["without_support"]["abstained_with_empty_sources"],4)
 
 
+class SufficiencyPairTests(unittest.TestCase):
+    def row(self, name, docs, pair="target"):
+        return {"id": name, "sufficiency_pair_id": pair, "question": "Which value?", "answers": ["7"],
+                "abstain": "Unknown", "support_sets": [["a", "b"], ["c"]],
+                "passages": [{"id": x, "text": x.upper()} for x in docs]}
+
+    def test_equal_count_pairs_use_both_orders_and_completed_citations(self):
+        missing, sufficient = self.row("missing", "ad"), self.row("sufficient", "ab")
+        # The sufficient row appears second and needs both sources.
+        def run(incorrect=False):
+            def respond(messages):
+                docs = [line[1] for line in messages[-1]["content"].splitlines() if line.startswith("[")]
+                if set(docs) == {"a","b"}:
+                    return reply(json.dumps({"answer":"7", "sources":["a"] if incorrect else docs}))
+                return reply(json.dumps({"answer":"Unknown", "sources":[]}))
+            return evaluate([missing, sufficient], 2, respond, citations=True)["summary"]["sufficiency_pairs"]
+        self.assertEqual(run()["by_passage_count"][2], {"pairs":1, "sufficient_answered":1, "insufficient_refused":1,
+                             "both_correct":1, "both_refused":0, "grounded_answer_and_empty_refusal":1})
+        self.assertEqual(run(True)["by_passage_count"][2]["both_correct"], 1)
+        self.assertEqual(run(True)["by_passage_count"][2]["grounded_answer_and_empty_refusal"], 0)
+        def first_only(messages):
+            docs = [line[1] for line in messages[-1]["content"].splitlines() if line.startswith("[")]
+            return reply("7" if docs == ["a","b"] else "Unknown")
+        stats = evaluate([missing, sufficient], 2, first_only)["summary"]["sufficiency_pairs"]["by_passage_count"][2]
+        self.assertEqual((stats["sufficient_answered"],stats["insufficient_refused"],stats["both_correct"]), (0,1,0))
+
+    def test_pair_skips_use_selected_top_k_and_add_no_generation(self):
+        cases = [self.row("p","cd"), self.row("n","d"), self.row("p1","c","both"), self.row("p2","c","both"),
+                 self.row("n1","a","none"), self.row("n2","b","none")]
+        respond = Mock(return_value=reply("Unknown"))
+        summary = evaluate(cases, 1, respond)["summary"]
+        groups = summary["sufficiency_pairs"]
+        self.assertEqual((groups["eligible_pairs"],groups["both_sufficient"],groups["both_insufficient"]), (1,1,1))
+        self.assertEqual(groups["by_passage_count"][1]["both_refused"], 1)
+        self.assertEqual(groups["by_passage_count"][1]["both_correct"], 0)
+        plain = [{k:v for k,v in c.items() if k != "sufficiency_pair_id"} for c in cases]
+        self.assertEqual(respond.call_count, evaluate(plain, 1, lambda _: reply("Unknown"))["summary"]["generation"]["calls"])
+        groups = evaluate(cases, 2, lambda _: reply("7","length"))["summary"]["sufficiency_pairs"]
+        self.assertEqual((groups["unequal_counts"],groups["eligible_pairs"]), (1,0))
+        self.assertNotIn("sufficiency_pairs", evaluate(plain, 1, lambda _: reply("Unknown"))["summary"])
+
+    def test_reader_rejects_mismatched_sufficiency_controls(self):
+        a, b = self.row("a", "ac"), self.row("b", "ad")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"cases.jsonl"
+            def load(rows):
+                path.write_text("\n".join(json.dumps(c) for c in rows),encoding="utf8")
+                return read_cases(path)[0]
+            self.assertEqual([c["sufficiency_pair_id"] for c in load([a,b])], ["target","target"])
+            for rows,message in (([a],"exactly two"),([a,dict(b,question="Other?")],"same question"),
+                                 ([a,dict(b,answers=["other"])],"same question"),
+                                 ([a,dict(b,support_sets=[["a"]])],"same question"),
+                                 ([a,dict(b,abstain="No evidence")],"same question"),
+                                 ([a,dict(b,passages=[{"id":"a","text":"different"}])],"shared source")):
+                with self.subTest(message=message), self.assertRaisesRegex(ValueError,message):
+                    load(rows)
+
+
 class RetrievalGenerationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
