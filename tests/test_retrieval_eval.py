@@ -180,6 +180,74 @@ class RetrievalReportTests(unittest.TestCase):
         self.assertEqual(short["summary"]["candidate_preferences"]["ranked"]["scored_pairs"], 1)
 
 
+    def query_fixture(self):
+        first, second = read_cases(EXAMPLE)[0][:2]
+        rows = []
+        for i, (case, other) in enumerate(((first, second), (second, first))):
+            rows.append(dict(case, query_pair_id=f"world-{i}"))
+            rows.append(dict(case, id=f"lake-{i}", pair_id="lake",
+                             query_pair_id=f"world-{i}", question="镜湖馆的取件柜编号是多少？",
+                             answers=[other["answers"][0]], support_ids=["lake"]))
+        return rows
+
+    def test_two_axes_reuse_scores_and_require_both_questions_in_both_orders(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "cases.jsonl"
+            path.write_text("\n".join(json.dumps(row) for row in self.query_fixture()), encoding="utf8")
+            cases, _ = read_cases(path)
+
+        def lookup(prompt):
+            source = "[lake]" if "问题：镜湖馆" in prompt else "[green]"
+            return next((line[-2] for line in prompt.splitlines() if line.startswith(source)), "资料不足")
+
+        def generate(messages):
+            prompt = messages[-1]["content"]
+            return dict(reply(lookup(prompt)), prompt=prompt)
+
+        def probabilities(prompt, candidates):
+            return {"scores": [{"log_probability": -1 if c == lookup(prompt) else -5} for c in candidates]}
+
+        report = evaluate(cases, 2, generate)
+        scorer = Mock(side_effect=probabilities)
+        score_changed_answers(report, scorer)
+        self.assertEqual(scorer.call_count, 8)
+        all_correct = {"eligible_pairs": 2, "generated_exact": 2, "scored_pairs": 2,
+                       "preferred": 2, "positive_log_odds_shift": 2}
+        self.assertEqual(report["summary"]["paired_orders"], all_correct)
+        self.assertEqual(report["summary"]["changed_queries"]["paired_orders"], all_correct)
+        self.assertEqual([p["query_pair_id"] for p in report["query_candidate_scores"]], ["world-0", "world-1"])
+        for pair in report["query_candidate_scores"]:
+            self.assertEqual(pair["log_odds_shift"], {"ranked": 8, "reversed": 8})
+
+        def ignores_question(prompt, candidates):
+            value = next(line[-2] for line in prompt.splitlines() if line.startswith("[green]"))
+            return {"scores": [{"log_probability": -1 if c == value else -5} for c in candidates]}
+        score_changed_answers(report, ignores_question)
+        measured = report["summary"]["changed_queries"]["paired_orders"]
+        self.assertEqual((measured["preferred"], measured["positive_log_odds_shift"], measured["generated_exact"]), (0, 0, 2))
+        self.assertEqual(report["summary"]["paired_orders"]["preferred"], 1)
+
+        short = evaluate(cases, 1, generate)
+        score_changed_answers(short, probabilities)
+        self.assertEqual(short["summary"]["changed_queries"]["paired_orders"]["eligible_pairs"], 0)
+        self.assertEqual(short["query_candidate_scores"], [])
+
+    def test_query_pairs_reject_changed_evidence_and_overlapping_answers(self):
+        one, two = self.query_fixture()[:2]
+        one, two = ({k:v for k,v in row.items() if k != "pair_id"} for row in (one,two))
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "invalid.jsonl"
+            for other in (dict(two, passages=two["passages"][::-1]), dict(two, question=one["question"]),
+                          dict(two, answers=one["answers"]), dict(two, abstain="unknown"),
+                          dict(two, passages=[dict(two["passages"][0], text="更新的登记"), two["passages"][1]])):
+                with self.subTest(other=other), self.assertRaisesRegex(ValueError, "query pair"):
+                    path.write_text("\n".join(map(json.dumps, (one, other))), encoding="utf8")
+                    read_cases(path)
+            with self.assertRaisesRegex(ValueError, "exactly two"):
+                path.write_text(json.dumps(one), encoding="utf8")
+                read_cases(path)
+
+
 class RetrievalGenerationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

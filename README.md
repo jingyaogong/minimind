@@ -385,6 +385,8 @@ python eval_llm.py --weight full_sft --retrieval_eval dataset/retrieval_eval_exa
 
 要检验模型是否会随资料改变答案，可为问题和来源排序相同、事实及答案不同的两行设置同一 `pair_id`。报告分别给出两次自由生成都命中的题对数，以及两次都给当下正确答案更高概率的题对数。后者在每次实际输入后比较两行各自的第一个标准答案，累加完整答案及结束词元的对数概率。候选答案长度会影响这个分数。报告的 `paired_orders` 只统计确实有两种段落顺序的题对，要求同一题对在两种事实和两种顺序下均答对或均偏好正确候选。每个顺序的 `log_odds_shift` 是从事实 B 换到事实 A 后，候选 A 相对 B 的对数优势变化量。正值表示资料使偏好朝正确方向移动，即使同一个候选仍然占优。跨检查点时用 `--retrieval_prompt plain` 或 `--retrieval_prompt chat` 固定模板，用 `--retrieval_instruction FILE` 读取自定义 UTF-8 指令，文件里的 `{abstain}` 会替换为该题的缺证短答。
 
+也可以给两道问题设置相同的 `query_pair_id`：两行提供完全相同的有序资料，改问另一对象或字段，且各自的可接受答案互不重合。两行可分别标注所需来源。报告的 `changed_queries.paired_orders` 只计两道题都找齐依据、段落确实有两种顺序的题对，给出四次生成均答对、四次均偏好正确候选，以及两个顺序下候选概率都随问题向正确方向变化的题对数。同一行可以同时参加事实和问题对照。
+
 <details>
 <summary>注：其它须知</summary>
 

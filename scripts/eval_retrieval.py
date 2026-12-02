@@ -65,20 +65,26 @@ def read_cases(path):
                 if case["id"] in ids:
                     raise ValueError(f"duplicate case ID {case['id']}")
                 ids.add(case["id"])
-                if "pair_id" in row:
-                    if not case["answers"]:
-                        raise ValueError("a changed-answer pair requires gold answers")
-                    case["pair_id"] = _text(row["pair_id"])
-                    pairs.setdefault(case["pair_id"], []).append(case)
+                for key in ("pair_id", "query_pair_id"):
+                    if key in row:
+                        if not case["answers"]:
+                            raise ValueError("a changed-answer pair requires gold answers")
+                        case[key] = _text(row[key])
+                        pairs.setdefault((key, case[key]), []).append(case)
                 cases.append(case)
             except (TypeError, KeyError, ValueError) as exc:
                 raise ValueError(f"{path}:{line_number}: {exc}") from exc
     if not cases:
         raise ValueError(f"{path}: no cases")
-    for pair_id, group in pairs.items():
+    for (key, pair_id), group in pairs.items():
         if len(group) != 2:
             raise ValueError(f"pair {pair_id} needs exactly two cases")
         a, b = group
+        if key == "query_pair_id":
+            if (a["question"] == b["question"] or a["passages"] != b["passages"] or
+                    a["abstain"] != b["abstain"] or set(a["answers"]).intersection(b["answers"])):
+                raise ValueError(f"query pair {pair_id} needs distinct questions and answers and identical ranked passages and abstention")
+            continue
         groups = _support_sets(a)
         docs_a, docs_b = ({doc["id"]: doc["text"] for doc in c["passages"]} for c in group)
         if (a["question"] != b["question"] or groups != _support_sets(b) or
@@ -242,11 +248,11 @@ def score_continuations(model, tokenizer, device, prompt, candidates):
     return {"scores": scores}
 
 
-def score_changed_answers(report, score):
+def _score_pairs(cases, key, score):
     pairs = {}
-    for row in report["cases"]:
-        if "pair_id" in row and any(g.issubset(row["found_support_ids"]) for g in _support_sets(row)):
-            pairs.setdefault(row["pair_id"], []).append(row)
+    for row in cases:
+        if key in row and any(g.issubset(row["found_support_ids"]) for g in _support_sets(row)):
+            pairs.setdefault(row[key], []).append(row)
     details = []
     counts = {mode: {"scored_pairs": 0, "both_preferred": 0} for mode in ("ranked", "reversed")}
     paired_orders = {"eligible_pairs": 0, "generated_exact": 0, "scored_pairs": 0,
@@ -255,14 +261,14 @@ def score_changed_answers(report, score):
         if len(rows) != 2:
             continue
         candidates = [row["answers"][0] for row in rows]
-        entry = {"pair_id": pair_id, "case_ids": [row["id"] for row in rows], "candidates": candidates}
+        entry = {key: pair_id, "case_ids": [row["id"] for row in rows], "candidates": candidates}
         margins = {}
         for mode in counts:
             worlds = [score(row["runs"][mode]["prompt"], candidates) for row in rows]
             entry[mode] = worlds
             if all("scores" in world for world in worlds):
                 counts[mode]["scored_pairs"] += 1
-                # Gold is candidate A in the first fact assignment and B in the second.
+                # Each case supplies its own correct answer as one of the two candidates.
                 margins[mode] = [world["scores"][i]["log_probability"] - world["scores"][1-i]["log_probability"]
                                  for i, world in enumerate(worlds)]
                 counts[mode]["both_preferred"] += min(margins[mode]) > 0
@@ -275,9 +281,33 @@ def score_changed_answers(report, score):
                 paired_orders["preferred"] += all(min(values) > 0 for values in margins.values())
                 paired_orders["positive_log_odds_shift"] += all(shift > 0 for shift in entry["log_odds_shift"].values())
         details.append(entry)
-    report["summary"]["candidate_preferences"] = counts
-    report["summary"]["paired_orders"] = paired_orders
-    report["candidate_scores"] = details
+    return counts, paired_orders, details
+
+
+def score_changed_answers(report, score):
+    cases = report["cases"]
+    summary = report["summary"]
+    has_query_pairs = any("query_pair_id" in row for row in cases)
+
+    # A row can belong to both comparisons. Each answer has a log probability
+    # given the prompt, independent of its position in the candidate list.
+    cache = {}
+
+    def cached_score(prompt, candidates):
+        key = (prompt, *candidates)
+        if key not in cache:
+            result = score(prompt, candidates)
+            cache[key] = result
+            reverse_key = (prompt, *reversed(candidates))
+            cache[reverse_key] = dict(result, scores=result["scores"][::-1]) if "scores" in result else result
+        return cache[key]
+
+    counts, orders, details = _score_pairs(cases, "pair_id", cached_score if has_query_pairs else score)
+    summary["candidate_preferences"], summary["paired_orders"], report["candidate_scores"] = counts, orders, details
+    if has_query_pairs:
+        counts, orders, details = _score_pairs(cases, "query_pair_id", cached_score)
+        summary["changed_queries"] = {"candidate_preferences": counts, "paired_orders": orders}
+        report["query_candidate_scores"] = details
 
 
 def run_retrieval(args, load_model):

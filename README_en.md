@@ -384,6 +384,8 @@ The evaluator takes the top k passages, then generates greedily in ranked order,
 
 Give two rows the same `pair_id` to test a change in facts while keeping the question and source ranking fixed. The report counts pairs where both generated answers are exact and, separately, pairs where the model gives the correct candidate higher probability in both settings. It compares each row’s first accepted answer against the other using summed token log probabilities, including EOS, after the actual input prompt. Candidate length affects this score. The `paired_orders` summary counts pairs with distinct passage orders and tests whether the same pair succeeds under both facts in both orders, for generation and candidate preference. Each order’s `log_odds_shift` measures how much the log odds of A versus B increase from fact B to fact A. A positive shift can occur even when the same candidate remains the favourite. Use `--retrieval_prompt plain` or `--retrieval_prompt chat` to hold the template fixed across checkpoints. Supply a UTF-8 instruction with `--retrieval_instruction FILE` and use `{abstain}` to insert the expected reply for each row.
 
+Use the same `query_pair_id` on two distinct questions about identical ranked passages to change the requested entity or field. Give them disjoint accepted answers and annotate the sources required by each question. Under `changed_queries.paired_orders`, both cases must have complete evidence and two distinct passage orders. The report counts pairs with four exact generations, four correct candidate preferences, and a positive shift toward the correct candidate in both orders. A row can participate in both a fact pair and a query pair.
+
 <details>
 <summary>Note: Other Information</summary>
 
