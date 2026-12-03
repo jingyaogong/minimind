@@ -403,6 +403,8 @@ python eval_llm.py --weight full_sft --retrieval_eval dataset/retrieval_eval_exa
 
 用 `python scripts/prepare_retrieval_spans.py ranked.jsonl cases.jsonl` 转换，再将 `cases.jsonl` 交给 `--retrieval_eval`。转换按同一来源的字符区间检查整段依据，接受完整覆盖它的每个切片。问题依赖上下文时，可把描述对象和关系的短句一起标作依据。原始语料没有答案的题使用空的 `answer_spans` 对象。
 
+训练带来源的短答时，用 `python scripts/prepare_retrieval_sft.py cases.jsonl train.jsonl --top-k 3` 导出原生 SFT 和蒸馏脚本可读的 `conversations`。助手回答取第一个有完整可见依据的答案，并引用对应的 A、B 等编号。可用 `--order both` 写出原序和倒序，编号始终对应原始排名。明确标为无答案的题输出空引用拒答。有答案但展示资料缺少完整标注依据的行默认跳过。逐题确认资料不足后，可用 `--missing abstain` 将这些行也写成拒答。指定与训练相同的 `--max-seq-len 340` 可检查每条完整回答和结束符能否放进模型输入。若某题超长，命令会给出题号和所需词元数。
+
 <details>
 <summary>注：其它须知</summary>
 

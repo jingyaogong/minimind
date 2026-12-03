@@ -402,6 +402,8 @@ For ranked excerpts, supply the parent `source_id`, zero-based Unicode character
 
 Run `python scripts/prepare_retrieval_spans.py ranked.jsonl cases.jsonl`, then pass `cases.jsonl` to `--retrieval_eval`. Every excerpt covering an entire annotated quote at its original position is an accepted citation. Include the clause that identifies the subject and relation when the answer needs that context. For questions with no annotated answer in the corpus, give an empty `answer_spans` object.
 
+Export citation-grounded conversations for native SFT or distillation with `python scripts/prepare_retrieval_sft.py cases.jsonl train.jsonl --top-k 3`. The assistant targets the first answer with a complete visible support set. It cites local source labels in ranked order. `--order both` emits the original and reversed passage orders with stable labels. Explicitly unanswerable cases yield an empty-source refusal. Rows with annotated answers but no visible complete citation are skipped by default. After checking the retrieved text for alternate evidence, use `--missing abstain` to train refusals on those rows. Set `--max-seq-len 340` to match the native trainer and check the complete answer and turn ending in both empty-thinking variants. An overlength example reports its ID and required token count before the output is replaced.
+
 <details>
 <summary>Note: Other Information</summary>
 
