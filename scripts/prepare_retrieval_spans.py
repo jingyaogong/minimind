@@ -1,5 +1,6 @@
 """Convert source offsets and evidence quotes into MiniMind retrieval evaluation cases."""
 import argparse
+from itertools import groupby
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -29,26 +30,68 @@ def chunk_id(span):
     return f"{quote(source, safe='/')}@{start}-{start + len(text)}"
 
 
+def read_annotations(row):
+    if ("answer_spans" in row) == ("answer_span_sets" in row):
+        raise ValueError("provide exactly one of answer_spans or answer_span_sets")
+    grouped = "answer_span_sets" in row
+    field = "answer_span_sets" if grouped else "answer_spans"
+    if not isinstance(row[field], dict):
+        raise ValueError(f"{field} must map answers to evidence quotes")
+    annotations = {}
+    for answer, alternatives in row[field].items():
+        if not isinstance(alternatives, list) or not alternatives:
+            raise ValueError("provide at least one evidence quote for each answer")
+        groups = set()
+        evidence_sets = alternatives if grouped else ([record] for record in alternatives)
+        for records in evidence_sets:
+            if not isinstance(records, list) or not records:
+                raise ValueError("an evidence set must be a nonempty list of quotes")
+            group = frozenset(interval(record) for record in records)
+            if len(group) != len(records) or group in groups:
+                raise ValueError("duplicate evidence quote or evidence set")
+            groups.add(group)
+        annotations[answer] = groups
+    return annotations
+
+
+def covering_sources(gold, passages):
+    parent, begin, evidence = gold
+    end = begin + len(evidence)
+    covered = set()
+    for chunk in passages:
+        source, start, text = chunk
+        if source != parent:
+            continue
+        left, right = max(begin, start), min(end, start + len(text))
+        if left < right and evidence[left-begin:right-begin] != text[left-start:right-start]:
+            raise ValueError(f"source {source} disagrees with the annotated text at [{left}, {right})")
+        if start <= begin and end <= start + len(text):
+            covered.add(chunk_id(chunk))
+    return covered or {chunk_id(gold)}
+
+
+def minimal_sets(options):
+    kept = []
+    for _, group in groupby(sorted(options, key=len), key=len):
+        minimal = [option for option in group if not any(smaller < option for smaller in kept)]
+        kept.extend(minimal)
+    return kept
+
+
 def resolve_support(annotations, passages):
-    groups = {}
-    for answer, spans in annotations.items():
-        sources = set()
-        for gold in spans:
-            parent, begin, evidence = gold
-            end = begin + len(evidence)
-            covered = []
-            for chunk in passages:
-                source, start, text = chunk
-                if source != parent:
-                    continue
-                left, right = max(begin, start), min(end, start + len(text))
-                if left < right and evidence[left-begin:right-begin] != text[left-start:right-start]:
-                    raise ValueError(f"source {source} disagrees with the annotated text at [{left}, {right})")
-                if start <= begin and end <= start + len(text):
-                    covered.append(chunk_id(chunk))
-            sources.update(covered or [chunk_id(gold)])
-        groups[answer] = [[source] for source in sorted(sources)]
-    return groups
+    quotes = {quote for groups in annotations.values() for group in groups for quote in group}
+    coverage = {quote: covering_sources(quote, passages) for quote in quotes}
+    resolved = {}
+    for answer, alternatives in annotations.items():
+        options = set()
+        for group in alternatives:
+            citations = [frozenset()]
+            for quote in sorted(group):
+                candidates = {cited | {source} for cited in citations for source in coverage[quote]}
+                citations = minimal_sets(candidates)
+            options.update(citations)
+        resolved[answer] = sorted((sorted(sources) for sources in minimal_sets(options)), key=lambda s: (len(s), s))
+    return resolved
 
 
 def convert(rows):
@@ -57,22 +100,12 @@ def convert(rows):
     for number, row in rows:
         try:
             if any(key in row for key in ("support_ids", "support_sets", "answer_support_sets")):
-                raise ValueError("answer_spans already defines the supporting sources")
-            declared = row["answer_spans"]
-            if not isinstance(declared, dict):
-                raise ValueError("answer_spans must map answers to evidence quotes")
-            annotations = {}
-            for answer, records in declared.items():
-                if not isinstance(records, list) or not records:
-                    raise ValueError("provide at least one evidence quote for each answer")
-                spans = [interval(record) for record in records]
-                if len(set(spans)) != len(spans):
-                    raise ValueError("duplicate evidence quote")
-                annotations[answer] = frozenset(spans)
+                raise ValueError("evidence annotations already define the supporting sources")
+            annotations = read_annotations(row)
             if not isinstance(row["passages"], list):
                 raise ValueError("passages must be a ranked list")
             chunks = [interval(record) for record in row["passages"]]
-            case = {k: v for k, v in row.items() if k not in ("passages", "answer_spans")}
+            case = {k: v for k, v in row.items() if k not in ("passages", "answer_spans", "answer_span_sets")}
             case["passages"] = [{"id": chunk_id(chunk), "text": chunk[2]} for chunk in chunks]
             if annotations:
                 case["answer_support_sets"] = resolve_support(annotations, chunks)
@@ -100,15 +133,17 @@ def prepare(source, output):
     if output.exists() and source.samefile(output):
         raise ValueError("input and output must be separate files")
 
-    def rows():
-        with source.open(encoding="utf-8-sig") as stream:
-            for number, line in enumerate(stream, 1):
-                if line.strip():
-                    try:
-                        yield number, json.loads(line, object_pairs_hook=_unique_keys)
-                    except ValueError as exc:
-                        raise ValueError(f"line {number}: {exc}") from exc
-    cases = convert(rows())
+    def rows(stream):
+        for number, line in enumerate(stream, 1):
+            if line.strip():
+                try:
+                    parsed = json.loads(line, object_pairs_hook=_unique_keys)
+                except ValueError as exc:
+                    raise ValueError(f"line {number}: {exc}") from exc
+                yield number, parsed
+
+    with source.open(encoding="utf-8-sig") as stream:
+        cases = convert(rows(stream))
     output.parent.mkdir(parents=True, exist_ok=True)
     stream = NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=output.parent, delete=False)
     temporary = Path(stream.name)

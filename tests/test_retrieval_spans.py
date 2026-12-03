@@ -26,6 +26,8 @@ class RetrievalSpanTests(unittest.TestCase):
             output = Path(directory) / "cases.jsonl"
             write_rows(source, rows)
             prepare(source, output)
+            for raw in output.read_text(encoding="utf-8").splitlines():
+                self.assertTrue({"answer_spans", "answer_span_sets"}.isdisjoint(json.loads(raw)))
             return read_cases(output)[0]
 
     def test_repeated_value_in_one_document_needs_annotated_occurrence(self):
@@ -40,6 +42,58 @@ class RetrievalSpanTests(unittest.TestCase):
         self.assertFalse(ranked["answer_and_sources_exact"])
         self.assertEqual(scored["summary"]["retrieval"]["complete_cases"], 0)
         self.assertEqual(scored["cases"][0]["runs"]["without_support"]["source_ids"], ranked["source_ids"])
+
+    def test_joint_quotes_need_both_documents_in_evaluation_and_training(self):
+        from scripts.prepare_retrieval_sft import training_target
+
+        link = span(4, "东馆用蓝表", "索引")
+        value = span(8, "蓝表柜号四", "登记")
+        base = {"question": "东馆的柜号？", "answer_span_sets": {"四": [[link, value]]},
+                "sufficiency_pair_id": "east"}
+        full, partial = self.convert(dict(base, id="both", passages=[link, value]),
+                                     dict(base, id="value-only", passages=[span(20, "西馆用绿表", "索引"), value]))
+        for case, expected in ((full, {"sources": ["A", "B"], "answer": "四"}),
+                               (partial, {"sources": [], "answer": full["abstain"]})):
+            ranks = {p["id"]: i for i, p in enumerate(case["passages"], 1)}
+            self.assertEqual(training_target(case, ranks), expected)
+        data = evaluate([full, partial], 2, lambda _: reply("四", ["B"]), local_labels=True)
+        self.assertEqual(data["summary"]["retrieval"]["complete_cases"], 1)
+        self.assertFalse(any(row["runs"]["ranked"]["answer_and_sources_exact"] for row in data["cases"]))
+
+    def test_one_chunk_can_supply_two_quotes_and_separate_chunks_can_also_supply_them(self):
+        left, right = span(0, "甲乙"), span(2, "丙丁")
+        whole = span(0, "甲乙丙丁")
+        row = {"id": "q", "question": "哪一项？", "answer_span_sets": {"乙": [[right, left]]},
+               "passages": [whole, left, right]}
+        case, = self.convert(row)
+        a, b, c = [p["id"] for p in case["passages"]]
+        self.assertEqual(case["answer_support_sets"]["乙"], [[a], sorted([b, c])])
+
+    def test_alternative_joint_explanations_and_other_answers_stay_distinct(self):
+        a, b, c, d = [span(0, t, t) for t in "甲乙丙丁"]
+        row = {"id": "q", "question": "哪一项？", "passages": [a, b, c, d],
+               "answer_span_sets": {"一": [[a, b], [c]], "二": [[a, d]]}}
+        case, = self.convert(row)
+        ids = [p["id"] for p in case["passages"]]
+        self.assertEqual(case["answer_support_sets"]["一"], [[ids[2]], sorted(ids[:2])])
+        self.assertEqual(case["answer_support_sets"]["二"], [sorted([ids[0], ids[3]])])
+        scored = evaluate([case], 4, lambda _: reply("二", ["A", "B"]), local_labels=True)
+        self.assertFalse(scored["cases"][0]["runs"]["ranked"]["answer_and_sources_exact"])
+
+    def test_invalid_groups_preserve_the_existing_output(self):
+        a, b = span(0, "甲"), span(1, "乙")
+        base = {"id": "q", "question": "哪一项？", "passages": [a, b]}
+        with TemporaryDirectory() as directory:
+            source, output = (Path(directory) / k for k in ("in", "out"))
+            output.write_bytes(b"old")
+            for spec in ({"answer_span_sets": {"一": [[]]}}, {"answer_span_sets": {"一": [[a, a]]}},
+                         {"answer_span_sets": {"一": [[a, b], [b, a]]}},
+                         {"answer_span_sets": {}, "answer_spans": {}}, {"answer_span_sets": {"一": [a]}}):
+                with self.subTest(spec=spec):
+                    write_rows(source, [dict(base, **spec)])
+                    with self.assertRaisesRegex(ValueError, "line 1"):
+                        prepare(source, output)
+                    self.assertEqual(output.read_bytes(), b"old")
 
     def test_alternate_overlapping_chunks_and_answer_specific_groups(self):
         row = {"id": "r", "question": "哪个馆？",
