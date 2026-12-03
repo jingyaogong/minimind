@@ -268,6 +268,66 @@ class RetrievalReportTests(unittest.TestCase):
                 read_cases(path)
 
 
+    def test_local_citations_follow_the_record_through_reversal_and_withdrawal(self):
+        case = {"id": "hours", "question": "When?", "answers": ["9"], "abstain": "Unknown",
+                "support_sets": [["catalog/rota", "catalog/clock"], ["alternate"]],
+                "passages": [{"id": "catalog/rota", "text": "rota"}, {"id": "catalog/clock", "text": "9"},
+                             {"id": "catalog/other", "text": "other"}]}
+        shown = []
+
+        def respond(messages):
+            lines = [s for s in messages[-1]["content"].splitlines() if s.startswith("[")]
+            shown.append(lines)
+            value = {"sources": ["B", "A"], "answer": "9"} if "[B] 9" in lines else {"sources": [], "answer": "Unknown"}
+            return reply(json.dumps(value))
+
+        report = evaluate([case], 3, respond, local_labels=True)
+        row = report["cases"][0]
+        self.assertEqual(row["citation_labels"], {"A": "catalog/rota", "B": "catalog/clock", "C": "catalog/other"})
+        self.assertEqual(shown, [["[A] rota", "[B] 9", "[C] other"], ["[C] other", "[B] 9", "[A] rota"], ["[C] other"]])
+        for order in ("ranked", "reversed"):
+            run = row["runs"][order]
+            self.assertEqual(run["cited_labels"], ["B", "A"])
+            self.assertEqual(run["cited_source_ids"], ["catalog/clock", "catalog/rota"])
+            self.assertEqual(json.loads(run["raw"])["sources"], ["B", "A"])
+            self.assertTrue(run["answer_and_sources_exact"])
+        self.assertTrue(row["runs"]["without_support"]["empty_source_abstention"])
+        self.assertEqual(report["summary"]["generation"]["calls"], 3)
+
+    def test_local_citations_reject_hidden_labels_even_when_the_external_id_matches(self):
+        case = {"id": "collision", "question": "When?", "answers": ["9"], "abstain": "Unknown",
+                "support_ids": ["secret"], "passages": [{"id": "B", "text": "other"}, {"id": "secret", "text": "9"}]}
+        def respond(messages):
+            present = "[B] 9" in messages[-1]["content"].splitlines()
+            return reply(json.dumps({"sources": ["B", "secret"] if present else ["B"], "answer": "9" if present else "Unknown"}))
+
+        runs = evaluate([case], 2, respond, local_labels=True)["cases"][0]["runs"]
+        self.assertEqual(runs["ranked"]["cited_source_ids"], ["secret"])
+        self.assertEqual(runs["ranked"]["unknown_source_ids"], ["secret"])
+        self.assertTrue(runs["ranked"]["exact_answer"])
+        self.assertFalse(runs["ranked"]["citations_exact"])
+        missing = runs["without_support"]
+        self.assertEqual(missing["source_ids"], ["B"])
+        self.assertEqual(missing["cited_labels"], ["B"])
+        self.assertEqual(missing["cited_source_ids"], [])
+        self.assertEqual(missing["unknown_source_ids"], ["B"])
+        self.assertTrue(missing["abstained"])
+        self.assertFalse(missing["empty_source_abstention"])
+
+    def test_local_labels_cover_more_than_26_sources_and_only_the_selected_top_k(self):
+        case = {"id":"many", "question":"Which?", "answers":["27"], "abstain":"Unknown", "support_ids":["db/27"],
+                "passages":[{"id":f"db/{n}", "text":str(n)} for n in range(1, 29)]}
+        def respond(messages):
+            return reply('{"sources":["AA"],"answer":"27"}')
+
+        row = evaluate([case], 27, respond, local_labels=True)["cases"][0]
+        self.assertEqual(len(row["citation_labels"]), 27)
+        self.assertEqual(row["citation_labels"]["Z"], "db/26")
+        self.assertEqual(row["citation_labels"]["AA"], "db/27")
+        self.assertTrue(row["runs"]["reversed"]["answer_and_sources_exact"])
+        self.assertEqual(row["runs"]["without_support"]["unknown_source_ids"], ["AA"])
+        self.assertNotIn("db/28", row["citation_labels"].values())
+
     def test_citations_match_one_visible_sufficient_set_and_keep_value_separate(self):
         row = {"id":"rota", "question":"Which shift?", "answers":["晚班"], "abstain":"未提供",
                "support_sets":[["notice"],["team","hours"]], "passages":[{"id":i,"text":i} for i in ("hours","team","spare")]}

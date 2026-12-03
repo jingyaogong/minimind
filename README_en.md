@@ -390,6 +390,8 @@ Assign the same `sufficiency_pair_id` to two rows with the same question, answer
 
 Add `--retrieval_citations` to evaluate a JSON response such as `{"sources":["green"],"answer":"2"}`. Source order is immaterial. The cited IDs must exactly match one annotated sufficient set and all must have been shown. The report retains the raw output and counts correct answers with incorrect sources, correct answers with exact sources, unseen IDs, and abstentions with an empty list when evidence is incomplete. The query and fact pair metrics include four generations with both answer and sources correct. Candidate short-answer likelihoods are available in plain short-answer mode.
 
+Use `--retrieval_citations local` for long external IDs. The top-k records receive labels A, B, …, Z, AA by original rank and retain them under reversal and withdrawal. Each case stores the label-to-original-ID map in `citation_labels`. Each run keeps the model’s `cited_labels` and resolves only labels on the records actually shown. Unmatched output strings stay in `unknown_source_ids`, including on refusals.
+
 <details>
 <summary>Note: Other Information</summary>
 

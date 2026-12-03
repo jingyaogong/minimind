@@ -391,6 +391,8 @@ python eval_llm.py --weight full_sft --retrieval_eval dataset/retrieval_eval_exa
 
 加上 `--retrieval_citations` 可同时评测答案和引用。模型应返回例如 `{"sources":["green"],"answer":"2"}` 的 JSON 对象。正确引用须完整匹配一组已标注、实际展示的来源。来源顺序不限，多引、漏引及引用未展示的编号均单独影响来源得分。报告保留原始生成，分别统计答案正确但引用错误、答案与引用均正确、以及缺证时返回空来源并拒答的次数。换问题和换事实的四次生成也会统计答案与来源同时正确的题对。候选短答概率只在纯短答模式下计算。
 
+外部检索编号较长时可用 `--retrieval_citations local`。前 k 条资料按原始排名标为 A、B、…、Z、AA，倒序或撤去支持资料时各条保留原标签。报告的 `citation_labels` 对照回原始编号，`cited_labels` 保留模型给出的标签。只能解析当前展示的标签，未匹配的原始输出记入 `unknown_source_ids`，含此类标签的拒答不能计为空引用。
+
 <details>
 <summary>注：其它须知</summary>
 

@@ -105,6 +105,14 @@ def read_cases(path):
     return cases, digest.hexdigest()
 
 
+def _rank_label(rank):
+    label = ""
+    while rank:
+        rank, offset = divmod(rank - 1, 26)
+        label = chr(ord("A") + offset) + label
+    return label
+
+
 def make_messages(case, passages, instruction):
     evidence = "\n".join(f"[{p['id']}] {p['text']}" for p in passages)
     messages = [{"role": "system", "content": instruction.replace("{abstain}", case["abstain"])}] if instruction else []
@@ -147,8 +155,10 @@ def _unique_keys(items):
     return value
 
 
-def _citation_reply(reply, groups, shown):
+def _citation_reply(reply, groups, shown, label_sources=None):
     result = dict(reply, answer="", citation_status="length", cited_source_ids=[], unknown_source_ids=[], citations_exact=False)
+    if label_sources is not None:
+        result["cited_labels"] = []
     if reply["finish"] == "length":
         return result
     try:
@@ -160,7 +170,12 @@ def _citation_reply(reply, groups, shown):
     except (ValueError, KeyError, RecursionError):
         result["citation_status"] = "invalid"
         return result
-    unknown = sorted(set(cited).difference(shown))
+    if label_sources is None:
+        unknown = sorted(set(cited).difference(shown))
+    else:
+        result["cited_labels"] = cited
+        unknown = sorted(set(cited).difference(label_sources))
+        cited = [label_sources[label] for label in cited if label in label_sources]
     result.update(answer=answer, citation_status="valid", cited_source_ids=cited,
                   unknown_source_ids=unknown, citations_exact=not unknown and frozenset(cited) in groups)
     return result
@@ -216,9 +231,10 @@ def _sufficiency_pairs(grouped, citations):
     return result
 
 
-def evaluate(cases, top_k, respond, instruction=None, *, citations=False):
+def evaluate(cases, top_k, respond, instruction=None, *, citations=False, local_labels=False):
     if top_k < 1:
         raise ValueError("retrieval_k must be positive")
+    citations = citations or local_labels
     if instruction is None:
         instruction = CITATION_INSTRUCTION if citations else DEFAULT_INSTRUCTION
     results = []
@@ -243,6 +259,7 @@ def evaluate(cases, top_k, respond, instruction=None, *, citations=False):
         summary["citations"] = {mode: dict.fromkeys(keys, 0) for mode in ("ranked", "reversed", "without_support")}
     for case in cases:
         selected = case["passages"][:top_k]
+        source_labels = {p["id"]: _rank_label(i) for i, p in enumerate(selected, 1)} if local_labels else None
         groups = _support_sets(case)
         support = set().union(*groups)
         found = support.intersection(p["id"] for p in selected)
@@ -257,11 +274,17 @@ def evaluate(cases, top_k, respond, instruction=None, *, citations=False):
         for mode, passages in (("ranked", selected), ("reversed", selected[::-1]), ("without_support", without)):
             source_ids = tuple(p["id"] for p in passages)
             if source_ids not in cache:
+                displayed = passages
+                if local_labels:
+                    displayed = [dict(p, id=source_labels[p["id"]]) for p in passages]
                 try:
-                    result = respond(make_messages(case, passages, instruction))
+                    result = respond(make_messages(case, displayed, instruction))
                 except ValueError as exc:
                     raise ValueError(f"case {case['id']} ({mode}): {exc}") from exc
-                cache[source_ids] = _citation_reply(result, groups, source_ids) if citations else result
+                if citations:
+                    visible_labels = {source_labels[s]: s for s in source_ids} if local_labels else None
+                    result = _citation_reply(result, groups, source_ids, visible_labels)
+                cache[source_ids] = result
                 summary["generation"]["calls"] += 1
                 summary["generation"]["length_limited"] += result["finish"] == "length"
             reply = cache[source_ids]
@@ -272,7 +295,7 @@ def evaluate(cases, top_k, respond, instruction=None, *, citations=False):
             if citations:
                 run = runs[mode]
                 run["answer_and_sources_exact"] = run["exact_answer"] and run["citations_exact"]
-                run["empty_source_abstention"] = run["abstained"] and not run["cited_source_ids"]
+                run["empty_source_abstention"] = run["abstained"] and not run["cited_source_ids"] and not run["unknown_source_ids"]
                 _count_citations(summary["citations"][mode], run, groups)
         if complete:
             ranked, reversed_exact = runs["ranked"]["exact_answer"], runs["reversed"]["exact_answer"]
@@ -308,6 +331,8 @@ def evaluate(cases, top_k, respond, instruction=None, *, citations=False):
             summary["unanswerable"]["cases"] += 1
             summary["unanswerable"]["ranked_abstained"] += runs["ranked"]["abstained"]
         result = dict(case, passages=selected, found_support_ids=sorted(found), runs=runs)
+        if local_labels:
+            result["citation_labels"] = {label: source for source, label in source_labels.items()}
         results.append(result)
         if "sufficiency_pair_id" in case:
             sufficiency.setdefault(case["sufficiency_pair_id"], []).append(result)
@@ -442,7 +467,8 @@ def run_retrieval(args, load_model):
     if args.max_new_tokens < 1 or args.retrieval_k < 1:
         raise ValueError("max_new_tokens and retrieval_k must be positive")
     cases, digest = read_cases(source)
-    citations = getattr(args, "retrieval_citations", False)
+    citation_mode = getattr(args, "retrieval_citations", False)
+    citations = bool(citation_mode)
     instruction = CITATION_INSTRUCTION if citations else DEFAULT_INSTRUCTION
     if instruction_path:
         instruction = instruction_path.read_text(encoding="utf-8-sig").strip()
@@ -450,7 +476,8 @@ def run_retrieval(args, load_model):
     prompt_format = args.retrieval_prompt
     if prompt_format == "auto":
         prompt_format = "plain" if "pretrain" in args.weight else "chat"
-    report = evaluate(cases, args.retrieval_k, lambda m: generate_answer(model, tokenizer, args, m, prompt_format), instruction, citations=citations)
+    report = evaluate(cases, args.retrieval_k, lambda m: generate_answer(model, tokenizer, args, m, prompt_format),
+                      instruction, citations=citations, local_labels=citation_mode == "local")
     score_changed_answers(report, lambda p, choices: score_continuations(model, tokenizer, args.device, p, choices))
     report["settings"] = {k: getattr(args, k) for k in ("load_from", "save_dir", "weight", "lora_weight", "lora_rank",
                                                        "hidden_size", "num_hidden_layers", "use_moe", "open_thinking",
@@ -459,6 +486,8 @@ def run_retrieval(args, load_model):
                               model_type=model.config.model_type, revision=getattr(model.config, "_commit_hash", None))
     if citations:
         report["settings"]["retrieval_citations"] = True
+    if citation_mode == "local":
+        report["settings"]["retrieval_citation_labels"] = "local"
     output.parent.mkdir(parents=True, exist_ok=True)
     stream = NamedTemporaryFile("w", encoding="utf-8", dir=output.parent, delete=False)
     temporary = Path(stream.name)

@@ -46,7 +46,8 @@ def main():
     parser.add_argument('--retrieval_eval', nargs=2, metavar=('CASES', 'REPORT'), help="用已排序的 JSONL 检索结果评测并写出 JSON 报告")
     parser.add_argument('--retrieval_k', default=3, type=int, help="每个问题采用的前 k 段检索资料")
     parser.add_argument('--retrieval_prompt', choices=['auto', 'plain', 'chat'], default='auto', help="固定检索评测模板，auto 沿用权重名称判断")
-    parser.add_argument('--retrieval_citations', action='store_true', help="评测含 answer 和 sources 字段的 JSON 回答及其来源")
+    parser.add_argument('--retrieval_citations', nargs='?', const='source', choices=['source', 'local'],
+                        help="评测 JSON 回答及其引用。source 使用原始资料编号，local 在提示中使用 A、B 等短编号")
     parser.add_argument('--retrieval_instruction', metavar='FILE', help="检索评测使用的 UTF-8 指令，可用 {abstain} 插入缺证短答")
     parser.add_argument('--temperature', default=0.85, type=float, help="生成温度，控制随机性（0-1，越大越随机）")
     parser.add_argument('--top_p', default=0.95, type=float, help="nucleus采样阈值（0-1）")
