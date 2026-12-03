@@ -395,6 +395,14 @@ python eval_llm.py --weight full_sft --retrieval_eval dataset/retrieval_eval_exa
 
 同一问题的不同答案各有依据时，可用 `"answer_support_sets": {"甲": [["总表"], ["公告"]], "乙": [["总表"], ["清单", "附页"]]}` 替代 `support_ids` 或 `support_sets`。键就是可接受的答案。`乙` 引用 `公告` 时，答案和来源各自命中，但它们的组合计错。报告的 `crossed_answer_and_sources` 统计这种错配，`answer_supported_by_passages` 标明当前展示的资料能否支持模型给出的答案。
 
+检索器返回原文切片时，可以用字符位置标注依据。每条资料给出 `source_id`、从原文起点数的 Unicode 字符位置 `start`（从 0 开始）和 `text`。每个可接受答案列一个或多个能独立举证的原文片段。下面的资料只保留了西馆，不能用来回答东馆，即使柜号相同。
+
+```json
+{"id":"east","question":"东馆的柜号？","passages":[{"source_id":"柜台表","start":0,"text":"西馆四号"}],"answer_spans":{"四号":[{"source_id":"柜台表","start":9,"text":"东馆四号"}]}}
+```
+
+用 `python scripts/prepare_retrieval_spans.py ranked.jsonl cases.jsonl` 转换，再将 `cases.jsonl` 交给 `--retrieval_eval`。转换按同一来源的字符区间检查整段依据，接受完整覆盖它的每个切片。问题依赖上下文时，可把描述对象和关系的短句一起标作依据。
+
 <details>
 <summary>注：其它须知</summary>
 

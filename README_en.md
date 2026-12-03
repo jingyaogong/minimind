@@ -394,6 +394,14 @@ Use `--retrieval_citations local` for long external IDs. The top-k records recei
 
 When answers have different supporting records, use `"answer_support_sets": {"North": [["atlas"], ["treaty"]], "South": [["atlas"], ["map", "key"]]}` in place of `support_ids` or `support_sets`. The keys supply the accepted answers. A reply of `South` citing `treaty` matches a known value and a known source set individually. Its joint score is zero and it increments `crossed_answer_and_sources`. Each run also records whether the displayed passages support the generated answer in `answer_supported_by_passages`.
 
+For ranked excerpts, supply the parent `source_id`, zero-based Unicode character offset `start` and `text`. For each accepted answer, list one or more original quotes that independently support it. Here the retrieved west-counter entry gives the same number as the east counter.
+
+```json
+{"id":"east","question":"Which number is assigned to East?","passages":[{"source_id":"counters","start":0,"text":"West: 4"}],"answer_spans":{"4":[{"source_id":"counters","start":9,"text":"East: 4"}]}}
+```
+
+Run `python scripts/prepare_retrieval_spans.py ranked.jsonl cases.jsonl`, then pass `cases.jsonl` to `--retrieval_eval`. Every excerpt covering an entire annotated quote at its original position is an accepted citation. Include the clause that identifies the subject and relation when the answer needs that context.
+
 <details>
 <summary>Note: Other Information</summary>
 
