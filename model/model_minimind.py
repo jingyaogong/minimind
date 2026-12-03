@@ -10,6 +10,8 @@ from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 class MiniMindConfig(PretrainedConfig):
     model_type = "minimind"
     def __init__(self, hidden_size=768, num_hidden_layers=8, use_moe=False, **kwargs):
+        rope_parameters = kwargs.pop("rope_parameters", None)
+        rope_scaling = kwargs.pop("rope_scaling", None) or rope_parameters or {}
         super().__init__(**kwargs)
         self.hidden_size = hidden_size
         self.num_hidden_layers = num_hidden_layers
@@ -26,16 +28,20 @@ class MiniMindConfig(PretrainedConfig):
         self.intermediate_size = kwargs.get("intermediate_size", math.ceil(hidden_size * math.pi / 64) * 64)
         self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
         self.rms_norm_eps = kwargs.get("rms_norm_eps", 1e-6)
-        self.rope_theta = kwargs.get("rope_theta", 1e6)
+        self.rope_theta = rope_scaling.get("rope_theta", kwargs.get("rope_theta", 1e6))
         self.tie_word_embeddings = kwargs.get("tie_word_embeddings", True)
+        rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
         self.inference_rope_scaling = kwargs.get("inference_rope_scaling", False)
+        if rope_type is not None:
+            self.inference_rope_scaling = rope_type == "yarn"
         self.rope_scaling = {
             "beta_fast": 32,
             "beta_slow": 1,
             "factor": 16,
             "original_max_position_embeddings": 2048,
             "attention_factor": 1.0,
-            "type": "yarn"
+            "type": "yarn",
+            **rope_scaling,
         } if self.inference_rope_scaling else None
         ### MoE specific configs (ignored if use_moe = False)
         self.num_experts = kwargs.get("num_experts", 4)
@@ -210,6 +216,7 @@ class MiniMindModel(nn.Module):
         freqs_cos, freqs_sin = precompute_freqs_cis(dim=config.head_dim, end=config.max_position_embeddings, rope_base=config.rope_theta, rope_scaling=config.rope_scaling)
         self.register_buffer("freqs_cos", freqs_cos, persistent=False)
         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
+        self._rope_from_meta = self.freqs_cos.is_meta
 
     def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, **kwargs):
         batch_size, seq_length = input_ids.shape
@@ -218,9 +225,11 @@ class MiniMindModel(nn.Module):
         start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
         hidden_states = self.dropout(self.embed_tokens(input_ids))
         # Recompute RoPE buffers lost during meta-device init (transformers>=5.x)
-        if self.freqs_cos[0, 0] == 0:
+        if self._rope_from_meta:
             freqs_cos, freqs_sin = precompute_freqs_cis(dim=self.config.head_dim, end=self.config.max_position_embeddings, rope_base=self.config.rope_theta, rope_scaling=self.config.rope_scaling)
-            self.freqs_cos, self.freqs_sin = freqs_cos.to(hidden_states.device), freqs_sin.to(hidden_states.device)
+            self.freqs_cos = freqs_cos.to(device=hidden_states.device, dtype=self.freqs_cos.dtype)
+            self.freqs_sin = freqs_sin.to(device=hidden_states.device, dtype=self.freqs_sin.dtype)
+            self._rope_from_meta = False
         position_embeddings = (self.freqs_cos[start_pos:start_pos + seq_length], self.freqs_sin[start_pos:start_pos + seq_length])
         presents = []
         for layer, past_key_value in zip(self.layers, past_key_values):
