@@ -75,6 +75,23 @@ class RetrievalSpanTests(unittest.TestCase):
         self.assertTrue(ids[0].endswith("@1-4"))
         self.assertEqual(case["answer_support_sets"], {"乙": [[ids[0]]]})
 
+    def test_answerable_and_unanswerable_rows_in_a_bom_export(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "input.jsonl"
+            output = Path(directory) / "cases.jsonl"
+            kept = {"id": "east", "question": "东馆的柜号？", "passages": [span(0, "东馆四号")],
+                    "answer_spans": {"四号": [span(0, "东馆四号")]}}
+            empty = {"id": "unanswerable", "question": "开放日期？", "passages": [span(0, "东馆四号")], "answer_spans": {}}
+            write_rows(source, [kept, empty])
+            source.write_bytes(b"\xef\xbb\xbf" + source.read_bytes())
+            prepare(source, output)
+            cases, _ = read_cases(output)
+            self.assertEqual(cases[1]["support_ids"], [])
+            self.assertEqual(cases[1]["answers"], [])
+            data = evaluate(cases, 1, lambda _: reply("资料不足", []), local_labels=True)
+            self.assertEqual(data["summary"]["unanswerable"], {"cases":1, "ranked_abstained":1})
+            self.assertEqual(data["summary"]["retrieval"]["complete_cases"], 1)
+
     def test_overlapping_mismatches_and_malformed_offsets_leave_output_intact(self):
         with TemporaryDirectory() as directory:
             source = Path(directory) / "in"

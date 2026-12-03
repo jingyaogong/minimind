@@ -400,7 +400,7 @@ For ranked excerpts, supply the parent `source_id`, zero-based Unicode character
 {"id":"east","question":"Which number is assigned to East?","passages":[{"source_id":"counters","start":0,"text":"West: 4"}],"answer_spans":{"4":[{"source_id":"counters","start":9,"text":"East: 4"}]}}
 ```
 
-Run `python scripts/prepare_retrieval_spans.py ranked.jsonl cases.jsonl`, then pass `cases.jsonl` to `--retrieval_eval`. Every excerpt covering an entire annotated quote at its original position is an accepted citation. Include the clause that identifies the subject and relation when the answer needs that context.
+Run `python scripts/prepare_retrieval_spans.py ranked.jsonl cases.jsonl`, then pass `cases.jsonl` to `--retrieval_eval`. Every excerpt covering an entire annotated quote at its original position is an accepted citation. Include the clause that identifies the subject and relation when the answer needs that context. For questions with no annotated answer in the corpus, give an empty `answer_spans` object.
 
 <details>
 <summary>Note: Other Information</summary>

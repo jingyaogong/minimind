@@ -401,7 +401,7 @@ python eval_llm.py --weight full_sft --retrieval_eval dataset/retrieval_eval_exa
 {"id":"east","question":"东馆的柜号？","passages":[{"source_id":"柜台表","start":0,"text":"西馆四号"}],"answer_spans":{"四号":[{"source_id":"柜台表","start":9,"text":"东馆四号"}]}}
 ```
 
-用 `python scripts/prepare_retrieval_spans.py ranked.jsonl cases.jsonl` 转换，再将 `cases.jsonl` 交给 `--retrieval_eval`。转换按同一来源的字符区间检查整段依据，接受完整覆盖它的每个切片。问题依赖上下文时，可把描述对象和关系的短句一起标作依据。
+用 `python scripts/prepare_retrieval_spans.py ranked.jsonl cases.jsonl` 转换，再将 `cases.jsonl` 交给 `--retrieval_eval`。转换按同一来源的字符区间检查整段依据，接受完整覆盖它的每个切片。问题依赖上下文时，可把描述对象和关系的短句一起标作依据。原始语料没有答案的题使用空的 `answer_spans` 对象。
 
 <details>
 <summary>注：其它须知</summary>

@@ -59,7 +59,7 @@ def convert(rows):
             if any(key in row for key in ("support_ids", "support_sets", "answer_support_sets")):
                 raise ValueError("answer_spans already defines the supporting sources")
             declared = row["answer_spans"]
-            if not isinstance(declared, dict) or not declared:
+            if not isinstance(declared, dict):
                 raise ValueError("answer_spans must map answers to evidence quotes")
             annotations = {}
             for answer, records in declared.items():
@@ -74,7 +74,11 @@ def convert(rows):
             chunks = [interval(record) for record in row["passages"]]
             case = {k: v for k, v in row.items() if k not in ("passages", "answer_spans")}
             case["passages"] = [{"id": chunk_id(chunk), "text": chunk[2]} for chunk in chunks]
-            case["answer_support_sets"] = resolve_support(annotations, chunks)
+            if annotations:
+                case["answer_support_sets"] = resolve_support(annotations, chunks)
+            else:
+                case["support_ids"] = []
+                case.setdefault("answers", [])
             cases.append(case)
             if "sufficiency_pair_id" in case:
                 paired.setdefault(case["sufficiency_pair_id"], []).append((case, annotations, chunks))
@@ -84,6 +88,8 @@ def convert(rows):
         if len(pair) != 2 or pair[0][1] != pair[1][1]:
             raise ValueError(f"sufficiency pair {key} needs two cases with identical evidence annotations")
         (_, annotations, left), (_, _, right) = pair
+        if not annotations:
+            raise ValueError(f"sufficiency pair {key} requires an annotated answer")
         support = resolve_support(annotations, left + right)
         for case, _, _ in pair:
             case["answer_support_sets"] = support
@@ -93,8 +99,9 @@ def convert(rows):
 def prepare(source, output):
     if output.exists() and source.samefile(output):
         raise ValueError("input and output must be separate files")
+
     def rows():
-        with source.open(encoding="utf-8") as stream:
+        with source.open(encoding="utf-8-sig") as stream:
             for number, line in enumerate(stream, 1):
                 if line.strip():
                     try:
