@@ -25,7 +25,21 @@ def _strings(values, allow_empty=False):
     return result
 
 
-def _support_sets(case):
+def _read_support_sets(groups):
+    if not isinstance(groups, list) or not groups:
+        raise ValueError("expected a nonempty list of support sets")
+    cleaned = [_strings(group) for group in groups]
+    if len({frozenset(g) for g in cleaned}) != len(cleaned):
+        raise ValueError("duplicate support set")
+    return cleaned
+
+
+def _support_sets(case, answer=None):
+    if "answer_support_sets" in case:
+        choices = case["answer_support_sets"]
+        if answer is not None:
+            return {frozenset(g) for g in choices.get(answer, ())}
+        return {frozenset(g) for groups in choices.values() for g in groups}
     if "support_sets" in case:
         return {frozenset(group) for group in case["support_sets"]}
     return {frozenset(case["support_ids"])} if case["support_ids"] else set()
@@ -40,18 +54,25 @@ def read_cases(path):
             if not line.strip():
                 continue
             try:
-                row = json.loads(line)
+                row = json.loads(line, object_pairs_hook=_unique_keys)
                 case = {key: _text(row[key]) for key in ("id", "question")}
-                if "support_sets" in row:
-                    groups = row["support_sets"]
-                    if "support_ids" in row or not isinstance(groups, list) or not groups:
-                        raise ValueError("provide support_ids or a nonempty list of support_sets")
-                    case["support_sets"] = [_strings(group) for group in groups]
-                    if len(_support_sets(case)) != len(groups):
-                        raise ValueError("duplicate support set")
+                if sum(key in row for key in ("support_ids", "support_sets", "answer_support_sets")) != 1:
+                    raise ValueError("provide exactly one of support_ids, support_sets or answer_support_sets")
+                if "answer_support_sets" in row:
+                    linked = row["answer_support_sets"]
+                    if not isinstance(linked, dict) or not linked:
+                        raise ValueError("answer_support_sets needs a nonempty mapping of answers to support sets")
+                    names = _strings(list(linked))
+                    case["answer_support_sets"] = {name: _read_support_sets(groups) for name, groups in zip(names, linked.values())}
+                    case["answers"] = _strings(row.get("answers", names))
+                    if set(case["answers"]) != set(names):
+                        raise ValueError("answers and answer_support_sets must name the same answers")
                 else:
-                    case["support_ids"] = _strings(row["support_ids"], allow_empty=True)
-                case["answers"] = _strings(row["answers"], allow_empty=True)
+                    if "support_sets" in row:
+                        case["support_sets"] = _read_support_sets(row["support_sets"])
+                    else:
+                        case["support_ids"] = _strings(row["support_ids"], allow_empty=True)
+                    case["answers"] = _strings(row["answers"], allow_empty=True)
                 if bool(case["answers"]) != bool(_support_sets(case)):
                     raise ValueError("gold answers and supporting sources must both be provided or both be empty")
                 case["abstain"] = _text(row.get("abstain", "资料不足"))
@@ -83,7 +104,8 @@ def read_cases(path):
         a, b = group
         if key == "sufficiency_pair_id":
             if (a["question"] != b["question"] or set(a["answers"]) != set(b["answers"])
-                    or a["abstain"] != b["abstain"] or _support_sets(a) != _support_sets(b)):
+                    or a["abstain"] != b["abstain"]
+                    or any(_support_sets(a, answer) != _support_sets(b, answer) for answer in a["answers"])):
                 raise ValueError(f"sufficiency pair {pair_id} needs the same question, answers, support sets and abstention")
             docs = {doc["id"]: doc["text"] for doc in a["passages"]}
             if any(doc["id"] in docs and doc["text"] != docs[doc["id"]] for doc in b["passages"]):
@@ -187,11 +209,14 @@ def _count_citations(totals, run, groups):
     totals["valid_json_response"] += run["citation_status"] == "valid"
     totals["length_limited"] += run["citation_status"] == "length"
     totals["cited_unseen_source"] += bool(run["unknown_source_ids"])
+    if "answer_supported_by_passages" in run:
+        crossed = run["exact_answer"] and run["citations_exact"] and not run["answer_and_sources_exact"]
+        totals["crossed_answer_and_sources"] = totals.get("crossed_answer_and_sources", 0) + int(crossed)
     if visible:
         totals["complete_evidence"] += 1
         totals["exact_sources"] += run["citations_exact"]
         totals["answer_and_sources_exact"] += run["answer_and_sources_exact"]
-        totals["exact_answer_wrong_sources"] += run["exact_answer"] and not run["citations_exact"]
+        totals["exact_answer_wrong_sources"] += run["exact_answer"] and not run["answer_and_sources_exact"]
     else:
         totals["insufficient_evidence"] += 1
         totals["abstained_with_empty_sources"] += run["empty_source_abstention"]
@@ -258,6 +283,8 @@ def evaluate(cases, top_k, respond, instruction=None, *, citations=False, local_
                 "abstained_with_empty_sources")
         summary["citations"] = {mode: dict.fromkeys(keys, 0) for mode in ("ranked", "reversed", "without_support")}
     for case in cases:
+        if "answer_support_sets" in case and "answers" not in case:
+            case = dict(case, answers=list(case["answer_support_sets"]))
         selected = case["passages"][:top_k]
         source_labels = {p["id"]: _rank_label(i) for i, p in enumerate(selected, 1)} if local_labels else None
         groups = _support_sets(case)
@@ -292,9 +319,14 @@ def evaluate(cases, top_k, respond, instruction=None, *, citations=False, local_
             runs[mode] = dict(reply, source_ids=list(source_ids),
                               exact_answer=ended and reply["answer"] in case["answers"],
                               abstained=ended and reply["answer"] == case["abstain"])
+            run = runs[mode]
+            answer_groups = groups
+            if "answer_support_sets" in case:
+                answer_groups = _support_sets(case, run["answer"])
+                run["answer_supported_by_passages"] = run["exact_answer"] and any(g.issubset(source_ids) for g in answer_groups)
             if citations:
-                run = runs[mode]
-                run["answer_and_sources_exact"] = run["exact_answer"] and run["citations_exact"]
+                run["answer_and_sources_exact"] = (run["exact_answer"] and run["citations_exact"]
+                                                   and frozenset(run["cited_source_ids"]) in answer_groups)
                 run["empty_source_abstention"] = run["abstained"] and not run["cited_source_ids"] and not run["unknown_source_ids"]
                 _count_citations(summary["citations"][mode], run, groups)
         if complete:
@@ -390,7 +422,9 @@ def _score_pairs(cases, key, score, replies=None, citations=False):
     for pair_id, rows in pairs.items():
         if len(rows) != 2:
             continue
-        candidates = [row["answers"][0] for row in rows]
+        candidates = [next(answer for answer in row["answers"]
+                           if any(g.issubset(row["found_support_ids"]) for g in _support_sets(row, answer)))
+                      for row in rows]
         entry = {key: pair_id, "case_ids": [row["id"] for row in rows], "candidates": candidates}
         margins = {}
         for mode in counts:

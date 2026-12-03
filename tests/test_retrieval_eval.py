@@ -392,6 +392,72 @@ class RetrievalReportTests(unittest.TestCase):
         self.assertEqual(report["summary"]["citations"]["without_support"]["abstained_with_empty_sources"],4)
 
 
+class AnswerSupportTests(unittest.TestCase):
+    def setUp(self):
+        self.row = {"id": "river", "question": "Which river?", "abstain": "Unknown",
+                    "answer_support_sets": {"North": [["atlas"], ["treaty"]], "South": [["atlas"], ["map", "key"]]},
+                    "passages": [{"id": s, "text": s.upper()} for s in ("treaty", "map", "key", "neighbor")]}
+
+    def test_matched_values_and_sources_must_belong_together(self):
+        for local, source in ((False, "treaty"), (True, "A")):
+            with self.subTest(local=local):
+                def evaluate_value(answer):
+                    return evaluate([self.row], 4, lambda _: reply(json.dumps({"answer": answer, "sources": [source]})),
+                                    citations=True, local_labels=local)
+                wrong = evaluate_value("South")
+                for order in ("ranked", "reversed"):
+                    run = wrong["cases"][0]["runs"][order]
+                    self.assertTrue(run["exact_answer"] and run["citations_exact"] and run["answer_supported_by_passages"])
+                    self.assertFalse(run["answer_and_sources_exact"])
+                    counts = wrong["summary"]["citations"][order]
+                    self.assertEqual((counts["exact_answer_wrong_sources"], counts["crossed_answer_and_sources"]), (1, 1))
+                    self.assertTrue(evaluate_value("North")["cases"][0]["runs"][order]["answer_and_sources_exact"])
+                self.assertEqual(wrong["cases"][0]["runs"]["without_support"]["source_ids"], ["neighbor"])
+                self.assertFalse(wrong["cases"][0]["runs"]["without_support"]["answer_supported_by_passages"])
+                partial = evaluate([self.row], 1, lambda _: reply("South"))
+                self.assertTrue(partial["cases"][0]["runs"]["ranked"]["exact_answer"])
+                self.assertFalse(partial["cases"][0]["runs"]["ranked"]["answer_supported_by_passages"])
+        joined = evaluate([self.row], 4, lambda _: reply('{"answer":"South","sources":["C","B"]}'), local_labels=True)
+        self.assertTrue(joined["cases"][0]["runs"]["ranked"]["answer_and_sources_exact"])
+
+    def test_validate_normalized_answer_keys_and_source_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"cases.jsonl"
+            def read(row):
+                path.write_text(json.dumps(row),encoding="utf8")
+                return read_cases(path)[0][0]
+            canonical = read(self.row)
+            self.assertEqual(canonical["answers"], ["North", "South"])
+            self.assertEqual(read(canonical), canonical)
+            for extra in ({"answer_support_sets": {}}, {"answers": ["North"]}, {"support_ids":["treaty"]},
+                          {"answer_support_sets":{"x":[["a","b"],["b","a"]]}},
+                          {"answer_support_sets":{"é":[["x"]], "e\u0301":[["y"]]}},
+                          {"answer_support_sets":{"South":[[]]}}):
+                with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "cases.jsonl:1"):
+                    read(dict(self.row, **extra))
+
+    def test_sufficiency_pairs_reject_swapped_answer_links(self):
+        opts = self.row["answer_support_sets"]
+        a = dict(self.row, sufficiency_pair_id="p")
+        b = dict(a, id="missing", passages=[], answer_support_sets={"North":opts["South"],"South":opts["North"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"pairs.jsonl"
+            path.write_text("\n".join(json.dumps(r) for r in (a,b)),encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "sufficiency pair p"):
+                read_cases(path)
+            b["answer_support_sets"] = opts
+            path.write_text("\n".join(json.dumps(r) for r in (a,b)),encoding="utf8")
+            self.assertEqual(len(read_cases(path)[0]), 2)
+
+    def test_plain_candidate_pairs_choose_an_answer_supported_at_top_k(self):
+        a = dict(self.row, query_pair_id="q", answers=["South","North"])
+        b = dict(a, id="other", question="Which lake?", answers=["Blue"], answer_support_sets={"Blue":[["treaty"]]})
+        report = evaluate([a,b], 2, lambda _: dict(reply("North"),prompt="model input"))
+        score = Mock(return_value={"scores":[{"log_probability":-1},{"log_probability":-2}]})
+        score_changed_answers(report,score)
+        self.assertEqual(report["query_candidate_scores"][0]["candidates"], ["North","Blue"])
+
+
 class SufficiencyPairTests(unittest.TestCase):
     def row(self, name, docs, pair="target"):
         return {"id": name, "sufficiency_pair_id": pair, "question": "Which value?", "answers": ["7"],

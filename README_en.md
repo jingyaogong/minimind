@@ -392,6 +392,8 @@ Add `--retrieval_citations` to evaluate a JSON response such as `{"sources":["gr
 
 Use `--retrieval_citations local` for long external IDs. The top-k records receive labels A, B, …, Z, AA by original rank and retain them under reversal and withdrawal. Each case stores the label-to-original-ID map in `citation_labels`. Each run keeps the model’s `cited_labels` and resolves only labels on the records actually shown. Unmatched output strings stay in `unknown_source_ids`, including on refusals.
 
+When answers have different supporting records, use `"answer_support_sets": {"North": [["atlas"], ["treaty"]], "South": [["atlas"], ["map", "key"]]}` in place of `support_ids` or `support_sets`. The keys supply the accepted answers. A reply of `South` citing `treaty` matches a known value and a known source set individually. Its joint score is zero and it increments `crossed_answer_and_sources`. Each run also records whether the displayed passages support the generated answer in `answer_supported_by_passages`.
+
 <details>
 <summary>Note: Other Information</summary>
 

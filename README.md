@@ -393,6 +393,8 @@ python eval_llm.py --weight full_sft --retrieval_eval dataset/retrieval_eval_exa
 
 外部检索编号较长时可用 `--retrieval_citations local`。前 k 条资料按原始排名标为 A、B、…、Z、AA，倒序或撤去支持资料时各条保留原标签。报告的 `citation_labels` 对照回原始编号，`cited_labels` 保留模型给出的标签。只能解析当前展示的标签，未匹配的原始输出记入 `unknown_source_ids`，含此类标签的拒答不能计为空引用。
 
+同一问题的不同答案各有依据时，可用 `"answer_support_sets": {"甲": [["总表"], ["公告"]], "乙": [["总表"], ["清单", "附页"]]}` 替代 `support_ids` 或 `support_sets`。键就是可接受的答案。`乙` 引用 `公告` 时，答案和来源各自命中，但它们的组合计错。报告的 `crossed_answer_and_sources` 统计这种错配，`answer_supported_by_passages` 标明当前展示的资料能否支持模型给出的答案。
+
 <details>
 <summary>注：其它须知</summary>
 
