@@ -14,7 +14,7 @@ import uvicorn
 from threading import Thread
 from queue import Queue
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
@@ -77,8 +77,6 @@ class CustomStreamer(TextStreamer):
 
     def on_finalized_text(self, text: str, stream_end: bool = False):
         self.queue.put(text)
-        if stream_end:
-            self.queue.put(None)
 
 
 def parse_response(text):
@@ -103,17 +101,16 @@ def parse_response(text):
     return text.strip(), reasoning_content, tool_calls or None
 
 
-def generate_stream_response(messages, temperature, top_p, max_tokens, tools=None, open_thinking=False):
+def generate_stream_response(inputs, temperature, top_p, max_tokens, open_thinking=False, context_limited=False):
     try:
-        new_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools or None, open_thinking=open_thinking)
-        inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
-
         queue = Queue()
         streamer = CustomStreamer(tokenizer, queue)
+        at_context_end = False
 
         def _generate():
+            nonlocal at_context_end
             try:
-                model.generate(
+                output_ids = model.generate(
                     inputs.input_ids,
                     max_new_tokens=max_tokens,
                     do_sample=temperature > 0,
@@ -124,8 +121,11 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
                     eos_token_id=tokenizer.eos_token_id,
                     streamer=streamer
                 )
+                if context_limited:
+                    at_context_end = output_ids[0, -1].item() != tokenizer.eos_token_id
             except Exception as e:
                 queue.put({"error": str(e)})
+            finally:
                 queue.put(None)
 
         Thread(target=_generate).start()
@@ -193,7 +193,8 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
         if pending:
             field = 'content' if thinking_ended else 'reasoning_content'
             yield json.dumps({"choices": [{"delta": {field: pending}}]}, ensure_ascii=False)
-        yield json.dumps({"choices": [{"delta": {}, "finish_reason": "tool_calls" if tool_count else "stop"}]}, ensure_ascii=False)
+        finish_reason = "length" if at_context_end else ("tool_calls" if tool_count else "stop")
+        yield json.dumps({"choices": [{"delta": {}, "finish_reason": finish_reason}]}, ensure_ascii=False)
 
     except Exception as e:
         yield json.dumps({"error": str(e)})
@@ -202,31 +203,44 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
 @app.post("/v1/chat/completions")
 def chat_completions(request: ChatRequest):
     try:
+        open_thinking = request.get_open_thinking()
+        prompt = tokenizer.apply_chat_template(request.messages, tokenize=False, add_generation_prompt=True,
+                                               tools=request.tools or None, open_thinking=open_thinking)
+        native = model.config.model_type == "minimind"
+        inputs = tokenizer(prompt, return_tensors="pt", truncation=not native)
+        max_tokens = request.max_tokens
+        context_limited = False
+        if native:
+            prompt_tokens = inputs.input_ids.shape[1]
+            limit = model.config.max_position_embeddings
+            input_limit = min(limit, tokenizer.model_max_length)
+            if prompt_tokens > input_limit:
+                message = f"The prompt contains {prompt_tokens} tokens, but the maximum input length is {input_limit}."
+                return JSONResponse(status_code=400, content={"error": {
+                    "type": "invalid_request_error", "code": "context_length_exceeded", "param": "messages", "message": message
+                }})
+            # The final input position can predict one more token without feeding it back.
+            available = limit - prompt_tokens + 1
+            context_limited = max_tokens >= available
+            max_tokens = min(max_tokens, available)
+        inputs = inputs.to(device)
         if request.stream:
             return StreamingResponse(
                 (f"data: {chunk}\n\n" for chunk in generate_stream_response(
-                    messages=request.messages,
+                    inputs=inputs,
                     temperature=request.temperature,
                     top_p=request.top_p,
-                    max_tokens=request.max_tokens,
-                    tools=request.tools,
-                    open_thinking=request.get_open_thinking()
+                    max_tokens=max_tokens,
+                    open_thinking=open_thinking,
+                    context_limited=context_limited
                 )),
                 media_type="text/event-stream"
             )
         else:
-            new_prompt = tokenizer.apply_chat_template(
-                request.messages,
-                tokenize=False,
-                add_generation_prompt=True,
-                tools=request.tools or None,
-                open_thinking=request.get_open_thinking()
-            )
-            inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
             with torch.no_grad():
                 generated_ids = model.generate(
                     inputs["input_ids"],
-                    max_new_tokens=request.max_tokens,
+                    max_new_tokens=max_tokens,
                     do_sample=request.temperature > 0,
                     attention_mask=inputs["attention_mask"],
                     pad_token_id=tokenizer.pad_token_id,
@@ -241,6 +255,7 @@ def chat_completions(request: ChatRequest):
                 message["reasoning_content"] = reasoning_content
             if tool_calls:
                 message["tool_calls"] = tool_calls
+            at_context_end = context_limited and generated_ids[0, -1].item() != tokenizer.eos_token_id
             return {
                 "id": f"chatcmpl-{int(time.time())}",
                 "object": "chat.completion",
@@ -250,7 +265,7 @@ def chat_completions(request: ChatRequest):
                     {
                         "index": 0,
                         "message": message,
-                        "finish_reason": "tool_calls" if tool_calls else "stop"
+                        "finish_reason": "length" if at_context_end else ("tool_calls" if tool_calls else "stop")
                     }
                 ]
             }
