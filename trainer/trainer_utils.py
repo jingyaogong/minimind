@@ -86,7 +86,7 @@ def setup_seed(seed: int):
 
 
 # ======== 断点保存与续训 ========
-def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoch=0, step=0, wandb=None, save_dir='../checkpoints', **kwargs):
+def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoch=0, step=0, wandb=None, save_dir='../checkpoints', loader=None, **kwargs):
     os.makedirs(save_dir, exist_ok=True)
     moe_path = '_moe' if lm_config.use_moe else ''
     ckp_path = f'{save_dir}/{weight}_{lm_config.hidden_size}{moe_path}.pth'
@@ -115,6 +115,9 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
             'world_size': dist.get_world_size() if dist.is_initialized() else 1,
             'wandb_id': wandb_id
         }
+        sampler = getattr(loader, 'batch_sampler', None)
+        if isinstance(sampler, EpochBatchSampler):
+            resume_data['sampler_state'] = sampler.state_at(step)
         for key, value in kwargs.items():
             if value is not None:
                 if hasattr(value, 'state_dict'):
@@ -135,8 +138,9 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
             saved_ws = ckp_data.get('world_size', 1)
             current_ws = dist.get_world_size() if dist.is_initialized() else 1
             if saved_ws != current_ws:
-                ckp_data['step'] = ckp_data['step'] * saved_ws // current_ws
-                Logger(f'GPU数量变化({saved_ws}→{current_ws})，step已自动转换为{ckp_data["step"]}')
+                ckp_data['saved_step'] = ckp_data.get('step', 0)
+                ckp_data['step'] = ckp_data['saved_step'] * saved_ws // current_ws
+                Logger(f'GPU数量变化({saved_ws}→{current_ws})，按断点的样本位置继续训练')
             return ckp_data
         return None
 
@@ -182,6 +186,44 @@ class SkipBatchSampler(Sampler):
     def __len__(self):
         total_batches = (len(self.sampler) + self.batch_size - 1) // self.batch_size
         return max(0, total_batches - self.skip_batches)
+
+
+class EpochBatchSampler(SkipBatchSampler):
+    def __init__(self, dataset, batch_size, epoch, seed=None, checkpoint=None):
+        world = dist.get_world_size() if dist.is_initialized() else 1
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        self.size = len(dataset)
+        self.global_batch = world * batch_size
+        run_seed = 42 if seed is None else seed
+        self.seed = 0 if seed is None and dist.is_initialized() else run_seed
+        self.offset = 0
+        if checkpoint:
+            # Older DDP samplers used PyTorch's default seed 0 and stored only a local step.
+            old_world = checkpoint.get('world_size', 1)
+            state = checkpoint.get('sampler_state', {})
+            old_ddp = old_world > 1 or (world == 1 and dist.is_initialized())
+            self.seed = state.get('seed', 0 if old_ddp else run_seed)
+            if checkpoint['epoch'] == epoch:
+                saved_step = checkpoint.get('saved_step', checkpoint.get('step', 0))
+                self.offset = min(self.size, state.get('samples_seen', saved_step * old_world * batch_size))
+
+        setup_seed(run_seed + epoch)
+        order = torch.randperm(self.size)
+        if self.seed != run_seed:
+            generator = torch.Generator().manual_seed(self.seed + epoch)
+            order = torch.randperm(self.size, generator=generator)
+        order = order.tolist()
+        if self.offset < self.size and world > 1:
+            # Match DistributedSampler padding, including datasets smaller than world size.
+            padding = -(self.size - self.offset) % world
+            order.extend(order[i % self.size] for i in range(padding))
+        shard = order[self.offset + rank::world] if world > 1 or self.offset else order
+        super().__init__(shard, batch_size)
+        self.start_step = (self.size + self.global_batch - 1) // self.global_batch - len(self)
+
+    def state_at(self, step):
+        seen = self.offset + (step - self.start_step) * self.global_batch
+        return {'seed': self.seed, 'samples_seen': min(self.size, seen)}
 
 
 # ======== 奖励模型 ========
