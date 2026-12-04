@@ -3,6 +3,7 @@ import torch
 import json
 import os
 import random
+import re
 from datasets import load_dataset, Features, Sequence, Value
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -36,6 +37,15 @@ def post_processing_chat(prompt_content, empty_think_ratio=0.2, remove_empty_thi
         if remove_empty_think:
             prompt_content = prompt_content.replace('<think>\n\n</think>\n\n', '')
     return prompt_content
+
+def _encode_chat(tokenizer, prompt, **kwargs):
+    # Keep the role newline in the prompt when BPE could merge it with answer indentation.
+    header = re.escape(f'{tokenizer.bos_token}assistant\n')
+    parts = re.split(rf'({header})(?=\s)', prompt)
+    if len(parts) == 1:
+        return tokenizer(prompt, **kwargs)
+    chunks = tokenizer(parts, add_special_tokens=False).input_ids
+    return tokenizer.prepare_for_model([token for chunk in chunks for token in chunk], **kwargs)
 
 class PretrainDataset(Dataset):
     def __init__(self, data_path, tokenizer, max_length=512):
@@ -111,7 +121,7 @@ class SFTDataset(Dataset):
         conversations = pre_processing_chat(sample['conversations'])
         prompt = self.create_chat_prompt(conversations)
         prompt = post_processing_chat(prompt)
-        input_ids = self.tokenizer(prompt).input_ids[:self.max_length]
+        input_ids = _encode_chat(self.tokenizer, prompt).input_ids[:self.max_length]
         input_ids += [self.tokenizer.pad_token_id] * (self.max_length - len(input_ids))
         labels = self.generate_labels(input_ids)
         # # === 调试打印 ===
@@ -149,11 +159,11 @@ class DPODataset(Dataset):
         remove_empty_think = random.random() > 0.2
         chosen_prompt = post_processing_chat(chosen_prompt, remove_empty_think=remove_empty_think)
         rejected_prompt = post_processing_chat(rejected_prompt, remove_empty_think=remove_empty_think)
-        chosen_encoding = self.tokenizer(
-            chosen_prompt, truncation=True, max_length=self.max_length, padding='max_length'
+        chosen_encoding = _encode_chat(
+            self.tokenizer, chosen_prompt, truncation=True, max_length=self.max_length, padding='max_length'
         )
-        rejected_encoding = self.tokenizer(
-            rejected_prompt, truncation=True, max_length=self.max_length, padding='max_length'
+        rejected_encoding = _encode_chat(
+            self.tokenizer, rejected_prompt, truncation=True, max_length=self.max_length, padding='max_length'
         )
 
         chosen_input_ids = chosen_encoding['input_ids']
