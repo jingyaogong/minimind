@@ -200,13 +200,37 @@ def generate_stream_response(inputs, temperature, top_p, max_tokens, open_thinki
         yield json.dumps({"error": str(e)})
 
 
+def order_tool_results(messages):
+    ordered = list(messages)
+    for i, turn in enumerate(messages):
+        if not isinstance(turn, dict) or turn.get("role") != "assistant":
+            continue
+        calls = turn.get("tool_calls")
+        if not isinstance(calls, list) or len(calls) < 2:
+            continue
+        end = i + 1
+        while end < len(messages) and isinstance(messages[end], dict) and messages[end].get("role") == "tool":
+            end += 1
+        replies = messages[i + 1:end]
+        call_ids = [c.get("id") for c in calls if isinstance(c, dict)]
+        reply_ids = [r.get("tool_call_id") for r in replies]
+        if (len(calls) == len(call_ids) == len(replies) and call_ids != reply_ids
+                and all(isinstance(k, str) and k for k in call_ids + reply_ids)
+                and len(set(call_ids)) == len(call_ids) and set(call_ids) == set(reply_ids)):
+            # The native template drops IDs and presents results in positional order.
+            by_id = dict(zip(reply_ids, replies))
+            ordered[i + 1:end] = [by_id[k] for k in call_ids]
+    return ordered
+
+
 @app.post("/v1/chat/completions")
 def chat_completions(request: ChatRequest):
     try:
         open_thinking = request.get_open_thinking()
-        prompt = tokenizer.apply_chat_template(request.messages, tokenize=False, add_generation_prompt=True,
-                                               tools=request.tools or None, open_thinking=open_thinking)
         native = model.config.model_type == "minimind"
+        messages = order_tool_results(request.messages) if native else request.messages
+        prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
+                                               tools=request.tools or None, open_thinking=open_thinking)
         inputs = tokenizer(prompt, return_tensors="pt", truncation=not native)
         max_tokens = request.max_tokens
         context_limited = False
