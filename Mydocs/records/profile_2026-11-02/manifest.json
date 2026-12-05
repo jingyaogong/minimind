@@ -1,0 +1,38 @@
+{
+  "nsys_version": "2023.2.3.1004-33186433v0",
+  "scenario": {
+    "layers": 8,
+    "hidden_size": 64,
+    "batch_size": 1,
+    "cache": "on",
+    "dtype": "float32",
+    "prompt": 128,
+    "prediction_steps": 32
+  },
+  "source_sha256": {
+    "Mydocs/labs/profile_forward.py": "075c8c63e861c9a659ee1b7769aaeb77e790d1f31c5d245391a683ebcca010a3",
+    "Mydocs/labs/analyze_forward_trace.py": "765c6755d5ab0acb0290f77fe11d9598df6d22b70f29a184fcf2d276f35ab075",
+    "Mydocs/labs/plot_forward_profile.py": "bb242ba9029065dded03bcc9bfdba50caf77e158612ceaba26755bba34db2cff",
+    "Mydocs/labs/probe_model.py": "d2f3f9901ae61ef1bcc3cc43a2dd35f3bcf56c25f84bdf2ca850438cbb31aaea",
+    "model/model_minimind.py": "8188a3165e9c9b8c1eac4c5889fbd67732cc0db54b10701d1a21a0526deb2c12"
+  },
+  "capture": {
+    "trace_trials": 3,
+    "unprofiled_baseline_trials": 7,
+    "sample": "none",
+    "cpuctxsw": "none",
+    "trace": "cuda,nvtx",
+    "capture_range": "cudaProfilerApi"
+  },
+  "artifacts": {
+    "forward_profile.png": 135039,
+    "forward_profile.svg": 76141,
+    "L8_H64_B1_cache_on.nsys-rep": 2098128,
+    "L8_H64_B1_cache_on.sqlite": 5263360,
+    "L8_H64_B1_cache_on_analysis.json": 17060,
+    "L8_H64_B1_cache_on_baseline.json": 8209,
+    "L8_H64_B1_cache_on_trace.json": 5870,
+    "nsys_stats_cuda_api_sum.csv": 610,
+    "nsys_stats_cuda_gpu_kern_sum.csv": 7368
+  }
+}

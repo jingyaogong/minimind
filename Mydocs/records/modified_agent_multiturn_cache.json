@@ -1,0 +1,113 @@
+{
+  "timestamp": "2026-11-29 11:00:02",
+  "device": "cuda",
+  "device_name": "NVIDIA GeForce RTX 4060",
+  "dtype": "float16",
+  "weights": "minimind-3 (64M Dense, L=8, H=768, Hkv=4)",
+  "trajectory_tokens": {
+    "turn1_prompt_with_6_tools": 771,
+    "bad_turn1_rolled_back": 32,
+    "valid_turn1_call": 34,
+    "turn2_obs_delta": 49,
+    "turn2_call": 55,
+    "turn3_obs_delta": 51,
+    "turn3_answer": 28,
+    "final_sequence_len": 988
+  },
+  "prefill_tokens": {
+    "baseline_full_reprefill_tokens": 3356,
+    "static_prefix_reuse_tokens": 871,
+    "saved_tokens": 2485,
+    "saved_pct": 74.05
+  },
+  "final_logits_max_abs_diff": 0.03515625,
+  "baseline_medians_ms": {
+    "turn1_and_bad_ms": 309.9309,
+    "retry_recovery_and_t1_ms": 334.3385,
+    "turn2_ms": 527.1988,
+    "turn3_ms": 273.0509,
+    "total_ms": 1439.2474
+  },
+  "static_reuse_medians_ms": {
+    "turn1_and_bad_ms": 322.0168,
+    "retry_recovery_and_t1_ms": 323.9144,
+    "turn2_ms": 533.426,
+    "turn3_ms": 272.1416,
+    "total_ms": 1448.5494
+  },
+  "end_to_end_speedup": 0.9936,
+  "raw_baseline_runs": [
+    {
+      "turn1_and_bad_ms": 312.13739999999746,
+      "retry_recovery_and_t1_ms": 320.0602999999944,
+      "turn2_ms": 535.1459000000034,
+      "turn3_ms": 273.3565999999996,
+      "total_ms": 1440.7001999999948
+    },
+    {
+      "turn1_and_bad_ms": 301.514300000008,
+      "retry_recovery_and_t1_ms": 335.4343999999969,
+      "turn2_ms": 511.6953999999936,
+      "turn3_ms": 269.25780000000543,
+      "total_ms": 1417.901900000004
+    },
+    {
+      "turn1_and_bad_ms": 309.9308999999977,
+      "retry_recovery_and_t1_ms": 334.3385000000012,
+      "turn2_ms": 540.2813999999978,
+      "turn3_ms": 273.0187000000086,
+      "total_ms": 1457.5695000000053
+    },
+    {
+      "turn1_and_bad_ms": 296.55979999999715,
+      "retry_recovery_and_t1_ms": 340.126699999999,
+      "turn2_ms": 527.1988000000079,
+      "turn3_ms": 275.3620999999953,
+      "total_ms": 1439.2473999999993
+    },
+    {
+      "turn1_and_bad_ms": 313.8375999999994,
+      "retry_recovery_and_t1_ms": 328.0052000000069,
+      "turn2_ms": 518.0568999999906,
+      "turn3_ms": 273.0509000000012,
+      "total_ms": 1432.950599999998
+    }
+  ],
+  "raw_static_runs": [
+    {
+      "turn1_and_bad_ms": 323.52519999999174,
+      "retry_recovery_and_t1_ms": 323.9144000000067,
+      "turn2_ms": 537.7335999999957,
+      "turn3_ms": 274.00420000000736,
+      "total_ms": 1459.1774000000014
+    },
+    {
+      "turn1_and_bad_ms": 322.4806000000058,
+      "retry_recovery_and_t1_ms": 304.4394000000068,
+      "turn2_ms": 529.6997999999888,
+      "turn3_ms": 271.9683000000117,
+      "total_ms": 1428.5881000000131
+    },
+    {
+      "turn1_and_bad_ms": 312.65570000000764,
+      "retry_recovery_and_t1_ms": 331.55730000000005,
+      "turn2_ms": 533.4259999999915,
+      "turn3_ms": 270.9104000000053,
+      "total_ms": 1448.5494000000044
+    },
+    {
+      "turn1_and_bad_ms": 322.0168000000001,
+      "retry_recovery_and_t1_ms": 313.9870999999914,
+      "turn2_ms": 524.3344000000008,
+      "turn3_ms": 272.14160000001186,
+      "total_ms": 1432.4799000000041
+    },
+    {
+      "turn1_and_bad_ms": 312.7814999999998,
+      "retry_recovery_and_t1_ms": 326.19929999999897,
+      "turn2_ms": 547.6491999999951,
+      "turn3_ms": 274.23590000000786,
+      "total_ms": 1460.8659000000016
+    }
+  ]
+}

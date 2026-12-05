@@ -1,0 +1,415 @@
+{
+  "scope": "Analyze Nsight Systems SQLite trial ranges with two separate timelines.\n\nHost Runtime API categories partition each main-thread NVTX trial window.\nGPU kernel/copy coverage is a separate, overlapping view; not SM utilization.\nKernel durations include arithmetic and device-memory accesses together.\n",
+  "sqlite": "D:\\project\\Myminimind\\Mydocs\\records\\profile_2026-11-02\\L8_H64_B1_cache_on.sqlite",
+  "host_overlap_rule": "If Runtime API intervals nest, priority is sync, memory, launch, other; outside is the complement.",
+  "limits": [
+    "Host and GPU percentages are separate views and must not be added.",
+    "Kernel duration includes arithmetic and memory access; explicit memcpy is not all device memory access.",
+    "Outside Runtime API includes Python/ATen, scheduling gaps and instrumentation; not pure CPU work.",
+    "All percentages refer to traced runs, not the unprofiled benchmark."
+  ],
+  "aggregate": {
+    "trial_count": 3,
+    "wall_ms": 1472.593589,
+    "host_partition_ms": {
+      "synchronization_api": 1.772744,
+      "memory_api": 4.637584,
+      "launch_api": 494.416128,
+      "other_cuda_api": 0.176152,
+      "outside_cuda_runtime_api": 971.590981
+    },
+    "host_partition_pct": {
+      "synchronization_api": 0.1203824336355983,
+      "memory_api": 0.3149262657831658,
+      "launch_api": 33.57451313744651,
+      "other_cuda_api": 0.011962024099237065,
+      "outside_cuda_runtime_api": 65.9782161390355
+    },
+    "kernel_union_ms": 52.08927,
+    "kernel_union_pct_of_wall": 3.537246826897601,
+    "memcpy_union_ms": 0.087491,
+    "memcpy_union_pct_of_wall": 0.005941286221367625,
+    "memset_union_ms": 0.0,
+    "memset_union_pct_of_wall": 0.0,
+    "device_activity_union_ms": 52.176761,
+    "device_activity_union_pct_of_wall": 3.5431881131189686,
+    "kernel_overlap_launch_api_ms": 2.876861,
+    "kernel_overlap_launch_api_pct_of_wall": 0.1953601469875746,
+    "kernel_overlap_sync_api_ms": 0.0,
+    "kernel_overlap_sync_api_pct_of_wall": 0.0,
+    "kernel_count": 44112,
+    "memcpy_count": 96,
+    "memcpy_bytes": 96,
+    "runtime_api_counts": {
+      "cudaLaunchKernel_v7000": 44112,
+      "cudaMemcpyAsync_v3020": 96,
+      "cudaStreamSynchronize_v3020": 96,
+      "cudaOccupancyMaxActiveBlocksPerMultiprocessor_v6050": 120,
+      "cudaDeviceSynchronize_v3020": 6
+    }
+  },
+  "windows": [
+    {
+      "name": "trial_0",
+      "start_ns": 19963957,
+      "end_ns": 641899295,
+      "wall_ns": 621935338,
+      "host_partition_ns": {
+        "synchronization_api": 678529,
+        "memory_api": 1837884,
+        "launch_api": 208754571,
+        "other_cuda_api": 71799,
+        "outside_cuda_runtime_api": 410592555
+      },
+      "kernel_union_ns": 17430587,
+      "memcpy_union_ns": 30815,
+      "memset_union_ns": 0,
+      "device_activity_union_ns": 17461402,
+      "kernel_overlap_launch_api_ns": 1223909,
+      "kernel_overlap_sync_api_ns": 0,
+      "kernel_count": 14704,
+      "memcpy_count": 32,
+      "memcpy_bytes": 32,
+      "runtime_api_counts": {
+        "cudaLaunchKernel_v7000": 14704,
+        "cudaMemcpyAsync_v3020": 32,
+        "cudaStreamSynchronize_v3020": 32,
+        "cudaOccupancyMaxActiveBlocksPerMultiprocessor_v6050": 40,
+        "cudaDeviceSynchronize_v3020": 2
+      }
+    },
+    {
+      "name": "trial_1",
+      "start_ns": 641968537,
+      "end_ns": 1091247041,
+      "wall_ns": 449278504,
+      "host_partition_ns": {
+        "synchronization_api": 568789,
+        "memory_api": 1747997,
+        "launch_api": 150915218,
+        "other_cuda_api": 70244,
+        "outside_cuda_runtime_api": 295976256
+      },
+      "kernel_union_ns": 17413269,
+      "memcpy_union_ns": 29667,
+      "memset_union_ns": 0,
+      "device_activity_union_ns": 17442936,
+      "kernel_overlap_launch_api_ns": 1050002,
+      "kernel_overlap_sync_api_ns": 0,
+      "kernel_count": 14704,
+      "memcpy_count": 32,
+      "memcpy_bytes": 32,
+      "runtime_api_counts": {
+        "cudaLaunchKernel_v7000": 14704,
+        "cudaMemcpyAsync_v3020": 32,
+        "cudaStreamSynchronize_v3020": 32,
+        "cudaOccupancyMaxActiveBlocksPerMultiprocessor_v6050": 40,
+        "cudaDeviceSynchronize_v3020": 2
+      }
+    },
+    {
+      "name": "trial_2",
+      "start_ns": 1091297273,
+      "end_ns": 1492677020,
+      "wall_ns": 401379747,
+      "host_partition_ns": {
+        "synchronization_api": 525426,
+        "memory_api": 1051703,
+        "launch_api": 134746339,
+        "other_cuda_api": 34109,
+        "outside_cuda_runtime_api": 265022170
+      },
+      "kernel_union_ns": 17245414,
+      "memcpy_union_ns": 27009,
+      "memset_union_ns": 0,
+      "device_activity_union_ns": 17272423,
+      "kernel_overlap_launch_api_ns": 602950,
+      "kernel_overlap_sync_api_ns": 0,
+      "kernel_count": 14704,
+      "memcpy_count": 32,
+      "memcpy_bytes": 32,
+      "runtime_api_counts": {
+        "cudaLaunchKernel_v7000": 14704,
+        "cudaMemcpyAsync_v3020": 32,
+        "cudaStreamSynchronize_v3020": 32,
+        "cudaOccupancyMaxActiveBlocksPerMultiprocessor_v6050": 40,
+        "cudaDeviceSynchronize_v3020": 2
+      }
+    }
+  ],
+  "stages": [
+    {
+      "name": "prefill",
+      "start_ns": 20001848,
+      "end_ns": 38879964,
+      "wall_ns": 18878116,
+      "host_partition_ns": {
+        "synchronization_api": 39547,
+        "memory_api": 63410,
+        "launch_api": 6128871,
+        "other_cuda_api": 71799,
+        "outside_cuda_runtime_api": 12574489
+      },
+      "kernel_union_ns": 908393,
+      "memcpy_union_ns": 1664,
+      "memset_union_ns": 0,
+      "device_activity_union_ns": 910057,
+      "kernel_overlap_launch_api_ns": 190251,
+      "kernel_overlap_sync_api_ns": 0,
+      "kernel_count": 506,
+      "memcpy_count": 1,
+      "memcpy_bytes": 1,
+      "runtime_api_counts": {
+        "cudaLaunchKernel_v7000": 506,
+        "cudaMemcpyAsync_v3020": 1,
+        "cudaStreamSynchronize_v3020": 1,
+        "cudaOccupancyMaxActiveBlocksPerMultiprocessor_v6050": 40,
+        "cudaDeviceSynchronize_v3020": 1
+      }
+    },
+    {
+      "name": "post_prefill",
+      "start_ns": 38898271,
+      "end_ns": 641881362,
+      "wall_ns": 602983091,
+      "host_partition_ns": {
+        "synchronization_api": 638982,
+        "memory_api": 1774474,
+        "launch_api": 202625700,
+        "other_cuda_api": 0,
+        "outside_cuda_runtime_api": 397943935
+      },
+      "kernel_union_ns": 16522194,
+      "memcpy_union_ns": 29151,
+      "memset_union_ns": 0,
+      "device_activity_union_ns": 16551345,
+      "kernel_overlap_launch_api_ns": 1033658,
+      "kernel_overlap_sync_api_ns": 0,
+      "kernel_count": 14198,
+      "memcpy_count": 31,
+      "memcpy_bytes": 31,
+      "runtime_api_counts": {
+        "cudaLaunchKernel_v7000": 14198,
+        "cudaMemcpyAsync_v3020": 31,
+        "cudaStreamSynchronize_v3020": 31,
+        "cudaDeviceSynchronize_v3020": 1
+      }
+    },
+    {
+      "name": "prefill",
+      "start_ns": 641971980,
+      "end_ns": 660454991,
+      "wall_ns": 18483011,
+      "host_partition_ns": {
+        "synchronization_api": 30885,
+        "memory_api": 33536,
+        "launch_api": 6242538,
+        "other_cuda_api": 70244,
+        "outside_cuda_runtime_api": 12105808
+      },
+      "kernel_union_ns": 903056,
+      "memcpy_union_ns": 1151,
+      "memset_union_ns": 0,
+      "device_activity_union_ns": 904207,
+      "kernel_overlap_launch_api_ns": 207887,
+      "kernel_overlap_sync_api_ns": 0,
+      "kernel_count": 506,
+      "memcpy_count": 1,
+      "memcpy_bytes": 1,
+      "runtime_api_counts": {
+        "cudaLaunchKernel_v7000": 506,
+        "cudaMemcpyAsync_v3020": 1,
+        "cudaStreamSynchronize_v3020": 1,
+        "cudaOccupancyMaxActiveBlocksPerMultiprocessor_v6050": 40,
+        "cudaDeviceSynchronize_v3020": 1
+      }
+    },
+    {
+      "name": "post_prefill",
+      "start_ns": 660466932,
+      "end_ns": 1091235818,
+      "wall_ns": 430768886,
+      "host_partition_ns": {
+        "synchronization_api": 537904,
+        "memory_api": 1714461,
+        "launch_api": 144672680,
+        "other_cuda_api": 0,
+        "outside_cuda_runtime_api": 283843841
+      },
+      "kernel_union_ns": 16510213,
+      "memcpy_union_ns": 28516,
+      "memset_union_ns": 0,
+      "device_activity_union_ns": 16538729,
+      "kernel_overlap_launch_api_ns": 842115,
+      "kernel_overlap_sync_api_ns": 0,
+      "kernel_count": 14198,
+      "memcpy_count": 31,
+      "memcpy_bytes": 31,
+      "runtime_api_counts": {
+        "cudaLaunchKernel_v7000": 14198,
+        "cudaMemcpyAsync_v3020": 31,
+        "cudaStreamSynchronize_v3020": 31,
+        "cudaDeviceSynchronize_v3020": 1
+      }
+    },
+    {
+      "name": "prefill",
+      "start_ns": 1091299421,
+      "end_ns": 1101611720,
+      "wall_ns": 10312299,
+      "host_partition_ns": {
+        "synchronization_api": 20833,
+        "memory_api": 25789,
+        "launch_api": 3600941,
+        "other_cuda_api": 34109,
+        "outside_cuda_runtime_api": 6630627
+      },
+      "kernel_union_ns": 899016,
+      "memcpy_union_ns": 736,
+      "memset_union_ns": 0,
+      "device_activity_union_ns": 899752,
+      "kernel_overlap_launch_api_ns": 116809,
+      "kernel_overlap_sync_api_ns": 0,
+      "kernel_count": 506,
+      "memcpy_count": 1,
+      "memcpy_bytes": 1,
+      "runtime_api_counts": {
+        "cudaLaunchKernel_v7000": 506,
+        "cudaMemcpyAsync_v3020": 1,
+        "cudaStreamSynchronize_v3020": 1,
+        "cudaOccupancyMaxActiveBlocksPerMultiprocessor_v6050": 40,
+        "cudaDeviceSynchronize_v3020": 1
+      }
+    },
+    {
+      "name": "post_prefill",
+      "start_ns": 1101619630,
+      "end_ns": 1492660861,
+      "wall_ns": 391041231,
+      "host_partition_ns": {
+        "synchronization_api": 504593,
+        "memory_api": 1025914,
+        "launch_api": 131145398,
+        "other_cuda_api": 0,
+        "outside_cuda_runtime_api": 258365326
+      },
+      "kernel_union_ns": 16346398,
+      "memcpy_union_ns": 26273,
+      "memset_union_ns": 0,
+      "device_activity_union_ns": 16372671,
+      "kernel_overlap_launch_api_ns": 486141,
+      "kernel_overlap_sync_api_ns": 0,
+      "kernel_count": 14198,
+      "memcpy_count": 31,
+      "memcpy_bytes": 31,
+      "runtime_api_counts": {
+        "cudaLaunchKernel_v7000": 14198,
+        "cudaMemcpyAsync_v3020": 31,
+        "cudaStreamSynchronize_v3020": 31,
+        "cudaDeviceSynchronize_v3020": 1
+      }
+    }
+  ],
+  "top_kernels": [
+    {
+      "name": "void at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl<at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float>>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+      "duration_ms": 8.783098,
+      "calls": 7827
+    },
+    {
+      "name": "std::enable_if<!T7, void>::type internal::gemvx::kernel<int, int, float, float, float, float, (bool)0, (bool)1, (bool)1, (bool)0, (int)7, (bool)0, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<const float>, cublasGemvTensorStridedBatched<const float>, cublasGemvTensorStridedBatched<float>, float>>(T13)",
+      "duration_ms": 7.054525,
+      "calls": 4557
+    },
+    {
+      "name": "void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<float, at::native::MeanOps<float, float, float, float>, unsigned int, float, (int)4>>(T3)",
+      "duration_ms": 5.257911,
+      "calls": 3168
+    },
+    {
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::rsqrt_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 2)]::operator ()() const::[lambda() (instance 2)]::operator ()() const::[lambda(float) (instance 1)], at::detail::Array<char *, (int)2>>(int, T2, T3)",
+      "duration_ms": 2.801635,
+      "calls": 3168
+    },
+    {
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::CUDAFunctorOnSelf_add<float>, at::detail::Array<char *, (int)2>>(int, T2, T3)",
+      "duration_ms": 2.747396,
+      "calls": 3168
+    },
+    {
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, void at::native::<unnamed>::pow_tensor_scalar_kernel_impl<float, float>(at::TensorIteratorBase &, T2)::[lambda(float) (instance 1)], at::detail::Array<char *, (int)2>>(int, T2, T3)",
+      "duration_ms": 2.730308,
+      "calls": 3168
+    },
+    {
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::CUDAFunctor_add<float>, at::detail::Array<char *, (int)3>>(int, T2, T3)",
+      "duration_ms": 2.664266,
+      "calls": 3072
+    },
+    {
+      "name": "void at::native::<unnamed>::CatArrayBatchedCopy<float, unsigned int, (int)4, (int)64, (int)64>(T1 *, at::native::<unnamed>::CatArrInputTensorMetadata<T1, T2, T4, T5>, at::native::<unnamed>::TensorSizeStride<T2, (unsigned int)4>, int, T2)",
+      "duration_ms": 2.396945,
+      "calls": 1536
+    },
+    {
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::BinaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float>>, at::detail::Array<char *, (int)3>>(int, T2, T3)",
+      "duration_ms": 2.155317,
+      "calls": 2349
+    },
+    {
+      "name": "void at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 2)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)]>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+      "duration_ms": 2.020386,
+      "calls": 1560
+    },
+    {
+      "name": "std::enable_if<!T7, void>::type internal::gemvx::kernel<int, int, float, float, float, float, (bool)0, (bool)1, (bool)1, (bool)0, (int)6, (bool)0, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<const float>, cublasGemvTensorStridedBatched<const float>, cublasGemvTensorStridedBatched<float>, float>>(T13)",
+      "duration_ms": 2.007851,
+      "calls": 1491
+    },
+    {
+      "name": "void at::native::<unnamed>::CatArrayBatchedCopy_aligned16_contig<float, unsigned int, (int)4, (int)128, (int)1>(T1 *, at::native::<unnamed>::CatArrInputTensorMetadata<T1, T2, T4, T5>, at::native::<unnamed>::TensorSizeStride<T2, (unsigned int)4>, int, T2)",
+      "duration_ms": 1.98968,
+      "calls": 1488
+    },
+    {
+      "name": "void at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl<at::native::neg_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 2)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)]>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+      "duration_ms": 1.707529,
+      "calls": 1536
+    },
+    {
+      "name": "std::enable_if<!T7, void>::type internal::gemvx::kernel<int, int, float, float, float, float, (bool)0, (bool)1, (bool)0, (bool)0, (int)6, (bool)0, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<const float>, cublasGemvTensorStridedBatched<const float>, cublasGemvTensorStridedBatched<float>, float>>(T13)",
+      "duration_ms": 1.230641,
+      "calls": 744
+    },
+    {
+      "name": "void at::native::triu_tril_kernel<float, int, (bool)1>(at::cuda::detail::TensorInfo<T1, T2>, at::cuda::detail::TensorInfo<T1, T2>, long long, long long)",
+      "duration_ms": 0.995233,
+      "calls": 768
+    },
+    {
+      "name": "void <unnamed>::softmax_warp_forward<float, float, float, (int)8, (bool)0, (bool)0>(T2 *, const T1 *, int, int, int, const bool *, int, bool)",
+      "duration_ms": 0.968653,
+      "calls": 744
+    },
+    {
+      "name": "void at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl<at::native::CUDAFunctor_add<float>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
+      "duration_ms": 0.872344,
+      "calls": 768
+    },
+    {
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::<unnamed>::silu_kernel(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 2)]::operator ()() const::[lambda(float) (instance 1)], at::detail::Array<char *, (int)2>>(int, T2, T3)",
+      "duration_ms": 0.762977,
+      "calls": 768
+    },
+    {
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::BUnaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float>>, at::detail::Array<char *, (int)2>>(int, T2, T3)",
+      "duration_ms": 0.697695,
+      "calls": 768
+    },
+    {
+      "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<float>, at::detail::Array<char *, (int)1>>(int, T2, T3)",
+      "duration_ms": 0.660543,
+      "calls": 864
+    }
+  ]
+}

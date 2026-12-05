@@ -1,0 +1,43 @@
+MiniMind CPU exercise harness verification
+Date: 2026-10-27 (Asia/Shanghai)
+Interpreter: D:/miniconda/envs/minimind/python.exe
+PyTorch: 2.14.0+cpu
+Scope: grader correctness checks only; no training, CUDA benchmark, or model quality test.
+
+Command: python Mydocs/labs/check_lab.py --self-test
+Exit code: 0
+HARNESS_PASS loss: reference satisfies contract
+HARNESS_PASS mask: reference satisfies contract
+HARNESS_PASS cache: reference satisfies contract
+HARNESS_PASS lora: reference satisfies contract
+HARNESS_PASS kd: reference satisfies contract
+HARNESS_PASS dpo: reference satisfies contract
+HARNESS_PASS grpo: reference satisfies contract
+MUTANT_REJECTED loss_no_shift
+MUTANT_REJECTED mask_wrong_denominator
+MUTANT_REJECTED cache_missing_V
+MUTANT_REJECTED lora_unrequested_scaling
+MUTANT_REJECTED kd_missing_T_squared
+MUTANT_REJECTED kd_reversed_KL
+MUTANT_REJECTED dpo_reversed_preference
+MUTANT_REJECTED dpo_unstable_log_sigmoid
+MUTANT_REJECTED grpo_sample_std
+MUTANT_REJECTED grpo_batch_normalization
+HARNESS_OK: 7 reference suites, 10 injected mistakes rejected.
+This checks the grader only. Student labs remain uncompleted until student_ops.py passes.
+
+Command: python Mydocs/labs/check_lab.py --lab all
+Exit code: 1 (expected: student TODOs remain)
+NOT_IMPLEMENTED loss
+NOT_IMPLEMENTED mask
+NOT_IMPLEMENTED cache
+NOT_IMPLEMENTED lora
+NOT_IMPLEMENTED kd
+NOT_IMPLEMENTED dpo
+NOT_IMPLEMENTED grpo
+STUDENT_RESULT: 0/7 passed
+
+Command: python Mydocs/labs/check_lab.py --lab loss
+Exit code: 1 (expected: student TODO remains)
+NOT_IMPLEMENTED loss
+STUDENT_RESULT: 0/1 passed

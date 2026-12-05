@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "mode": "verify",
+  "environment": {
+    "python": "3.9.18 (main, Sep 11 2023, 14:09:26) [MSC v.1916 64 bit (AMD64)]",
+    "python_executable": "D:\\miniconda\\envs\\minimind-cuda-lab\\Scripts\\python.exe",
+    "platform": "Windows-10-10.0.22621-SP0",
+    "torch": "2.1.0+cu121",
+    "transformers": "4.44.2",
+    "cuda_runtime": "12.1",
+    "device": "cuda",
+    "device_name": "NVIDIA GeForce RTX 4060",
+    "dtype": "float32",
+    "cpu_threads": 1,
+    "git_revision": "de9bcba6846aaba60c775fdcf3487f31705f809c",
+    "model_source_sha256": "8188a3165e9c9b8c1eac4c5889fbd67732cc0db54b10701d1a21a0526deb2c12",
+    "probe_source_sha256": "d2f3f9901ae61ef1bcc3cc43a2dd35f3bcf56c25f84bdf2ca850438cbb31aaea",
+    "model_weights_sha256": "fa48b409a850b36a5a2196e9886702bad9cec077a736bc53ca994cd307e1e22b",
+    "seed": 42,
+    "model_origin": "random_initialized_configurable_model",
+    "parameter_count": 42581760,
+    "float32_matmul_precision": "highest",
+    "cuda_matmul_allow_tf32": false,
+    "attention": "manual"
+  },
+  "model_config": {
+    "hidden_size": 768,
+    "num_hidden_layers": 8,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 192,
+    "intermediate_size": 1536,
+    "vocab_size": 128,
+    "max_position_embeddings": 64,
+    "dropout": 0.0,
+    "flash_attn": false
+  },
+  "model_config_sha256": "9312f2f50effc0382017b5ae44c25d93c71870e7192858f46803bcc80f2e868b",
+  "workload": {
+    "token_ids": [
+      [
+        91,
+        11,
+        23,
+        40,
+        98,
+        13,
+        63,
+        109,
+        40,
+        32,
+        79,
+        28,
+        72
+      ]
+    ],
+    "sha256": "1b58ded72b9e40c103155001ab64aa9b16decbfbb8c8f387bbdf646e9a2ff4eb",
+    "batch_size": 1,
+    "prompt_length": null,
+    "prediction_steps": null
+  },
+  "result": {
+    "status": "PASS",
+    "scope": "un-padded random token batches; full and cached forward; no language-quality evaluation",
+    "atol": 2e-05,
+    "rtol": 0.0002,
+    "cases": [
+      {
+        "chunks": [
+          13
+        ],
+        "max_abs_error": 0.0,
+        "cache_bytes": 319488,
+        "status": "PASS"
+      },
+      {
+        "chunks": [
+          12,
+          1
+        ],
+        "max_abs_error": 6.780028343200684e-07,
+        "cache_bytes": 319488,
+        "status": "PASS"
+      },
+      {
+        "chunks": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "max_abs_error": 1.0728836059570312e-06,
+        "cache_bytes": 319488,
+        "status": "PASS"
+      },
+      {
+        "chunks": [
+          3,
+          2,
+          8
+        ],
+        "max_abs_error": 9.5367431640625e-07,
+        "cache_bytes": 319488,
+        "status": "PASS"
+      },
+      {
+        "case": "future_tokens_do_not_change_prefix_logits",
+        "status": "PASS"
+      }
+    ]
+  }
+}

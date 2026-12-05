@@ -4,3 +4,16 @@ __pycache__/
 out
 website/
 docs-minimind/
+
+# Model weights, profiler dumps, and large binaries (>100MB GitHub limit)
+minimind-3/
+*.safetensors
+*.pth
+*.pt
+*.bin
+*.nsys-rep
+*.sqlite
+
+# Personal interview notes (kept local only)
+Mydocs/INTERVIEW_PRACTICE.md
+Mydocs/PORTFOLIO_PLAN.md

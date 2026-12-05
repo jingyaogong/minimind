@@ -1,0 +1,119 @@
+{
+  "model_config": {
+    "hidden_size": 768,
+    "num_hidden_layers": 8,
+    "num_attention_heads": 8,
+    "num_key_value_heads": 4,
+    "head_dim": 96,
+    "vocab_size": 6400
+  },
+  "dtype": "float32",
+  "warmup": 1,
+  "repeats": 3,
+  "workloads": [
+    {
+      "name": "p128_n64_b1",
+      "batch": 1,
+      "prompt_len": 128,
+      "decode_steps": 64,
+      "prompt_sample_head": [
+        652,
+        1855,
+        791,
+        6001,
+        2628,
+        5432,
+        5492,
+        2291
+      ],
+      "decode_sample_head": [
+        805,
+        5134,
+        2851,
+        4610,
+        4164,
+        2532,
+        2880,
+        1585
+      ]
+    },
+    {
+      "name": "p256_n128_b1",
+      "batch": 1,
+      "prompt_len": 256,
+      "decode_steps": 128,
+      "prompt_sample_head": [
+        5194,
+        5017,
+        2561,
+        1765,
+        6363,
+        5233,
+        5979,
+        5022
+      ],
+      "decode_sample_head": [
+        6051,
+        5646,
+        1464,
+        4873,
+        1335,
+        3419,
+        5070,
+        4941
+      ]
+    },
+    {
+      "name": "p512_n128_b1",
+      "batch": 1,
+      "prompt_len": 512,
+      "decode_steps": 128,
+      "prompt_sample_head": [
+        4503,
+        4596,
+        6374,
+        3756,
+        2702,
+        6204,
+        2409,
+        4441
+      ],
+      "decode_sample_head": [
+        2417,
+        5245,
+        2269,
+        4123,
+        2641,
+        609,
+        6084,
+        579
+      ]
+    },
+    {
+      "name": "p128_n64_b4",
+      "batch": 4,
+      "prompt_len": 128,
+      "decode_steps": 64,
+      "prompt_sample_head": [
+        2913,
+        1358,
+        2797,
+        4711,
+        1512,
+        3368,
+        2412,
+        1707
+      ],
+      "decode_sample_head": [
+        5532,
+        4572,
+        1187,
+        3819,
+        4094,
+        3699,
+        4004,
+        2942
+      ]
+    }
+  ]
+}

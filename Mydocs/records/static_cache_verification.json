@@ -1,0 +1,113 @@
+{
+  "timestamp": "2026-11-29 16:17:01",
+  "python": "3.9.18 (main, Sep 11 2023, 14:09:26) [MSC v.1916 64 bit (AMD64)]",
+  "platform": "Windows-10-10.0.22621-SP0",
+  "torch": "2.1.0+cu121",
+  "device": "cuda",
+  "device_name": "NVIDIA GeForce RTX 4060",
+  "dtype": "float32",
+  "total_cases": 9,
+  "passed_cases": 9,
+  "results": [
+    {
+      "name": "case_01_prefill_equivalence",
+      "status": "PASS",
+      "valid_length": 13,
+      "max_abs_error": 0.0
+    },
+    {
+      "name": "case_02_single_token_decode",
+      "status": "PASS",
+      "steps": 13,
+      "max_abs_error": 1.0728836059570312e-06
+    },
+    {
+      "name": "case_03_chunk_with_history",
+      "status": "PASS",
+      "schedules": [
+        [
+          3,
+          2,
+          8
+        ],
+        [
+          5,
+          4,
+          4
+        ]
+      ],
+      "max_abs_error": 1.0132789611816406e-06,
+      "future_leakage_diff": 0.0
+    },
+    {
+      "name": "case_04_batch_isolation",
+      "status": "PASS",
+      "batch0_max_diff": 0.0,
+      "batch1_max_diff": 3.58176851272583
+    },
+    {
+      "name": "case_05_exact_capacity",
+      "status": "PASS",
+      "capacity": 13,
+      "valid_length": 13,
+      "last_pos_abs_error": 7.152557373046875e-07
+    },
+    {
+      "name": "case_06_overflow_rejection",
+      "status": "PASS",
+      "valid_length_after_error": 12,
+      "error_message": "KV Cache 容量不足: 当前 valid_length=12, 新增 token=2, 超过最大容量 capacity=13"
+    },
+    {
+      "name": "case_07_reset_reuse_isolation",
+      "status": "PASS",
+      "reuse_vs_fresh_max_diff": 0.0
+    },
+    {
+      "name": "case_08_gqa_head_mapping",
+      "status": "PASS",
+      "configs": [
+        {
+          "kv_heads": 1,
+          "valid_shape": [
+            2,
+            11,
+            1,
+            8
+          ],
+          "valid_bytes": 2816,
+          "max_abs_error": 9.08970832824707e-07
+        },
+        {
+          "kv_heads": 2,
+          "valid_shape": [
+            2,
+            11,
+            2,
+            8
+          ],
+          "valid_bytes": 5632,
+          "max_abs_error": 1.1771917343139648e-06
+        },
+        {
+          "kv_heads": 4,
+          "valid_shape": [
+            2,
+            11,
+            4,
+            8
+          ],
+          "valid_bytes": 11264,
+          "max_abs_error": 9.08970832824707e-07
+        }
+      ]
+    },
+    {
+      "name": "case_09_agent_multiturn_prefix_reuse_and_rollback",
+      "status": "PASS",
+      "clean_trajectory_len": 26,
+      "rolled_back_tokens": 6,
+      "max_abs_error": 1.3262033462524414e-06
+    }
+  ]
+}
