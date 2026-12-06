@@ -1,0 +1,351 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+\renewcommand{\lecturechapter}{第 2 章 讀懂模型}
+
+\begin{document}
+\makelecturetitle{9}{混合專家模型（MoE）}{參數變多、運算不變：條件計算、路由、負載平衡}{6–8 小時}
+
+\begin{goals}
+  \item 說得出 MoE 想解決的問題：怎麼讓模型「知道得更多」卻不「算得更多」
+  \item 理解路由器（router）、top-$k$、總參數與啟用參數
+  \item 理解負載不平衡（專家崩塌）為什麼會發生，以及輔助 loss 怎麼對付它；能手算 Switch Transformer 的輔助 loss
+  \item 理解「選第幾個」不能微分帶來的梯度問題，以及 MiniMind 的直通技巧
+  \item 認識 MoE 的演進：1991 年的原始想法、Shazeer 2017、GShard、Switch、Mixtral、DeepSeekMoE
+  \item 把每個概念對應到 MiniMind 的 \code{MOEFeedForward}
+\end{goals}
+
+\textbf{先修}：第 4 課（softmax）、第 5 課（FFN、SwiGLU、softmax 的偏微分）、第 2 課（梯度）、第 3 課（\code{nn.ModuleList}）。
+
+\section{問題：想要更大的模型，但不想算更多}
+
+\subsection{越大越好，但越大越貴}
+第 5 課看過：GPT-1、2、3 的架構幾乎一樣，主要差在規模。一般來說，參數越多，模型能記住的知識越多、能力越強（第 10 課第 3 節的 scaling law）。但第 5 課 6.3 節也算過：每處理一個 token，運算量約是 $2N$——\textbf{參數加倍，運算就加倍}。
+
+這是因為一般的模型（叫 \textbf{dense}，稠密模型）每個 token 都會經過\textbf{所有}參數。問「法國的首都是哪裡」和「幫我寫一段 Python」，用的是完全同一套計算。
+
+\subsection{想法：每個 token 只叫醒一部分的參數}
+\textbf{一句話}：準備好幾組 FFN（叫「專家」），每個 token 只挑其中一兩個來用。參數總量變多，但每個 token 的運算量不變。
+
+比喻：一家醫院有很多科的醫生。病人進來，先到掛號處（\textbf{路由器}），掛號處看你的狀況，把你分到一兩科。醫院的總醫生數（總參數）很多，但每位病人只看一兩位醫生（啟用參數），看病的時間（運算量）不會因為醫院變大而變長。
+
+這種「依輸入決定要啟用哪些部分」的做法叫\textbf{條件計算}（conditional computation），模型叫\textbf{混合專家模型}（Mixture of Experts，MoE）。
+
+\begin{icbox}[MoE ≈ 多個功能單元 + dispatcher + clock gating]
+想像一顆處理器有很多個功能單元，前端的 dispatcher 看每一筆指令的內容，把它送到某一個功能單元；沒被選到的單元 clock gating 掉，不耗動態功率。晶片面積（總參數）很大，但每一筆指令只用到其中一個單元（啟用參數）。dispatcher 的設計要避免某個單元被塞爆、其他單元閒著——這正是第 4 節的負載平衡問題。
+\end{icbox}
+
+\section{MoE 怎麼運作}
+
+\subsection{結構：把 FFN 換成一群專家}
+Transformer block 裡有 attention 和 FFN（第 5 課）。MoE 通常只改 FFN：把一個 FFN 換成 $E$ 個結構相同、參數各自獨立的 FFN（專家 $\mathrm{FFN}_1,\dots,\mathrm{FFN}_E$），再加一個很小的\textbf{路由器}。Attention 不動。
+
+為什麼改 FFN？因為 FFN 本來就是每個 token \textbf{各自}處理、位置之間不互動（第 5 課 5.1 節），把不同的 token 送去不同的 FFN 很自然；而且 FFN 占了大部分參數，第 5 課也提到它被視為模型「存知識」的地方。
+
+\subsection{路由器：給每個專家打分數}
+路由器就是一個線性層 $W_r$（$C\times E$），加上 softmax：
+\[
+p=\mathrm{softmax}(xW_r),\qquad p=(p_1,\dots,p_E),\ \ \sum_i p_i=1
+\]
+$x$ 是一個 token 的 $1\times C$ 向量（MiniMind 的 $C=768$）。$p_i$ 可以理解成「這個 token 適合交給專家 $i$ 的程度」。
+
+\textbf{手算}（$C=2$、$E=3$）：$x=(1,2)$，$W_r=\begin{pmatrix}1&0&-1\\0&1&1\end{pmatrix}$，$xW_r=(1,\ 2,\ 1)$，softmax 後 $p\approx(0.21,\ 0.58,\ 0.21)$：這個 token 最適合專家 2。
+
+\subsection{Top-$k$：只挑分數最高的幾個}
+取 $p$ 最大的 $k$ 個專家，集合記作 $\mathcal{T}$，輸出是它們的加權和：
+\[
+y=\sum_{i\in\mathcal{T}}w_i\,\mathrm{FFN}_i(x)
+\]
+權重 $w_i$ 通常是 $p_i$，或把被選中的 $p_i$ 重新正規化成總和為 1。沒被選中的專家\textbf{完全不算}——這就是省運算的地方。
+
+\textbf{手算}：$E=4$、$k=2$。某個 token 的 $p=(0.1,\ 0.5,\ 0.3,\ 0.1)$，選中專家 2 和 3（機率最大的兩個）。重新正規化：$w_2=0.5/0.8=0.625$、$w_3=0.3/0.8=0.375$，輸出 $y=0.625\,\mathrm{FFN}_2(x)+0.375\,\mathrm{FFN}_3(x)$。專家 1 和 4 這次沒被叫醒。
+
+\subsection{總參數 vs 啟用參數}
+\begin{itemize}
+  \item \textbf{總參數}：所有專家加起來。決定模型「能存多少知識」，也決定要多少記憶體來放它。
+  \item \textbf{啟用參數}（active parameters）：每個 token 實際用到的。決定每個 token 的運算量。
+\end{itemize}
+MiniMind 的 MoE 版：$E=4$ 個專家、每次選 $k=1$ 個，每個專家跟 dense 版的 FFN 一樣大（$3\times768\times2432=5{,}603{,}328$）。
+\begin{center}\small
+\begin{tabular}{lrr}
+\toprule
+ & dense 版 & MoE 版 \\
+\midrule
+每層 FFN 參數 & 5,603,328 & $4\times5{,}603{,}328+\underbrace{768\times4}_{\text{路由器}}=22{,}416{,}384$ \\
+總參數 & 63,912,192 & \textbf{198,416,640} \\
+啟用參數 & 63,912,192 & \textbf{63,936,768} \\
+\bottomrule
+\end{tabular}
+\end{center}
+怎麼算的：MiniMind 有 8 層，每層的 FFN 從 1 個專家變成 4 個、再加路由器，總參數 $=63{,}912{,}192+8\times(22{,}416{,}384-5{,}603{,}328)=198{,}416{,}640$；每個 token 只經過 1 個專家，啟用參數 $=63{,}912{,}192+8\times3{,}072=63{,}936{,}768$。總參數變成約 3.1 倍，啟用參數只多了路由器的 24,576 個——每個 token 的運算量幾乎不變。
+
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,b/.style={draw,rounded corners=2pt,minimum height=7mm,align=center}]
+  \node[b] (x) at (0,0) {token 的向量 $x$};
+  \node[b,fill=warnbg] (r) at (3.2,0) {路由器\\$\mathrm{softmax}(xW_r)$};
+  \foreach \i/\y/\c in {1/1.5/accent!30, 2/0.5/gray!10, 3/-0.5/gray!10, 4/-1.5/gray!10} {
+    \node[b,fill=\c,minimum width=1.8cm] (e\i) at (6.6,\y) {專家 \i};
+  }
+  \node[b] (o) at (9.6,0) {$w\cdot\mathrm{FFN}_1(x)$};
+  \draw[-{Stealth}] (x) -- (r);
+  \draw[-{Stealth},thick,accent] (r.east) -- node[above,font=\footnotesize,sloped]{選中} (e1.west);
+  \foreach \i in {2,3,4} \draw[-{Stealth},gray!50,dashed] (r.east) -- (e\i.west);
+  \draw[-{Stealth},thick,accent] (e1.east) -- (o.west);
+  \node[font=\footnotesize,text=gray] at (6.6,-2.3) {其他專家這次不計算};
+\end{tikzpicture}
+\end{center}
+
+\textbf{代價}：
+\begin{itemize}
+  \item \textbf{記憶體}：推理時所有專家都要放在記憶體裡（不知道下一個 token 會用到誰），MoE 模型很吃記憶體。
+  \item \textbf{效果}：同樣的總參數，MoE 通常不如 dense（不是每個 token 都用到全部參數）；但同樣的\textbf{運算量}，MoE 通常比 dense 好。MoE 是用記憶體換運算。
+  \item \textbf{工程}：要平衡負載、處理梯度、分散式訓練時要在 GPU 之間交換 token（第 4、5 節）。
+\end{itemize}
+
+\section{演進}
+
+（下面的歷史框會提到 noisy top-$k$、負載平衡、capacity 等名詞，第 4、5 節會一一解釋，第一次讀可以先跳過名詞細節。）
+
+\begin{histbox}[MoE 的三十年]
+\textbf{1991：原始想法。}Jacobs、Jordan、Nowlan、Hinton 的〈Adaptive Mixtures of Local Experts〉：好幾個小網路（專家）加一個「門控網路」，門控網路決定每個輸入由哪個專家負責，目的是讓專家各自擅長資料的不同部分。那時所有專家都會算，重點是「分工」，不是「省運算」。
+
+\textbf{2017：稀疏的 MoE。}Shazeer 等人的〈Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer〉把 MoE 放進 LSTM 語言模型與翻譯模型，每次只選 top-$k$ 個專家（稀疏），專家數量多達數千到十幾萬個，模型最大到 1370 億參數。他們在路由分數上加可學習的雜訊（noisy top-$k$），並用額外的 loss 讓專家被平均使用。這篇奠定了「條件計算換規模」的路線。
+
+\textbf{2020：GShard。}Lepikhin 等人把 MoE 放進 Transformer（每隔一層把 FFN 換成 MoE，top-2），訓練出 6000 億參數的翻譯模型。重點是工程：把不同專家放在不同的機器上（expert parallelism），並設定每個專家最多收多少 token（capacity，見 4.3 節）。
+
+\textbf{2021：Switch Transformer。}Fedus、Zoph、Shazeer 把它簡化到極致：\textbf{每個 token 只選 1 個專家}（top-1）。他們發現 top-1 不但可行，還更省通訊、更簡單；提出了一個簡潔的負載平衡 loss（第 4.2 節），訓練出 1.6 兆參數的模型，在同樣的運算預算下，預訓練速度比 dense 的 T5 快數倍。\textbf{MiniMind 的 MoE 就是 Switch 這一型。}
+
+\textbf{2023–2025：開源大模型。}Mixtral 8x7B（Mistral AI）：8 個專家選 2 個，總參數約 467 億、啟用約 129 億，效果與當時更大的 dense 模型相當。DeepSeekMoE（2024）提出把專家切得更細（更多、更小的專家）並保留幾個\textbf{共享專家}（每個 token 都會用到，負責共通知識），之後的 DeepSeek-V3（6710 億總參數、每個 token 啟用約 370 億）主要改用不靠輔助 loss 的平衡方法（只另外保留一個係數極小的平衡 loss）。Qwen3 也有 MoE 版本（例如 2350 億總參數、啟用 220 億）。
+\end{histbox}
+
+\section{負載平衡}
+
+\subsection{問題：專家崩塌}
+\textbf{一句話}：路由器會傾向一直選同一兩個專家，其他專家沒事做，等於白放。
+
+為什麼？這是一個「富者越富」的循環：
+\begin{enumerate}
+  \item 剛初始化時，某個專家碰巧分數高一點，分到比較多的 token。
+  \item 它得到比較多的訓練，變得比其他專家好用。
+  \item 路由器發現選它 loss 比較低（路由器怎麼「發現」，見第 5 節），就更常選它。
+  \item 回到 2。
+\end{enumerate}
+最後可能絕大多數 token 都擠到同一個專家，MoE 退化成一個普通的 FFN，其他專家的參數全部浪費。分散式訓練時還有另一個問題：每個專家在不同的 GPU 上，被擠爆的那張 GPU 拖慢所有人。
+
+\subsection{輔助 loss（Switch Transformer 的版本）}
+解法是在主要的 loss 之外，加一個「懲罰不平均」的輔助 loss（auxiliary loss）。一個 batch 有 $n$ 個 token，第 $t$ 個 token 給專家 $i$ 的機率記作 $p_{t,i}$。對每個專家 $i$ 算兩個量：
+\[
+f_i=\frac{\text{分到專家 }i\text{ 的 token 數}}{n},\qquad P_i=\frac1n\sum_{t=1}^{n}p_{t,i}
+\]
+$f_i$ 是\textbf{實際分到的比例}，$P_i$ 是路由器給專家 $i$ 的\textbf{平均機率}。輔助 loss 是
+\[
+\mathcal{L}_{\text{aux}}=\alpha\cdot E\cdot\sum_{i=1}^{E}f_i\,P_i
+\]
+$\alpha$ 是一個小係數（Switch 用 0.01，MiniMind 用 $5\times10^{-4}$）。
+
+\textbf{手算}：$E=4$，4 個 token 的路由機率與選擇（top-1）：
+\begin{center}\small
+\begin{tabular}{cccccc}
+\toprule
+token $t$ & $p_{t,1}$ & $p_{t,2}$ & $p_{t,3}$ & $p_{t,4}$ & 選中 \\
+\midrule
+1 & 0.7 & 0.1 & 0.1 & 0.1 & 專家 1 \\
+2 & 0.6 & 0.2 & 0.1 & 0.1 & 專家 1 \\
+3 & 0.5 & 0.3 & 0.1 & 0.1 & 專家 1 \\
+4 & 0.1 & 0.1 & 0.7 & 0.1 & 專家 3 \\
+\midrule
+$f_i$ & 0.75 & 0 & 0.25 & 0 & \\
+$P_i$ & 0.475 & 0.175 & 0.25 & 0.1 & \\
+\bottomrule
+\end{tabular}
+\end{center}
+$\sum f_iP_i=0.75\times0.475+0.25\times0.25=0.41875$，乘上 $E=4$ 得 $1.675$，所以 $\mathcal{L}_{\text{aux}}=1.675\alpha$。如果完全平均（每個專家分到 1/4 的 token，平均機率也都是 1/4），$\sum f_iP_i=4\times\frac14\times\frac14=\frac14$，乘 $E$ 剛好是 $1$，$\mathcal{L}_{\text{aux}}=\alpha$。全部崩塌到一個專家（$f_1=P_1=1$）則是 $4\alpha$。乘上 $E$ 的用意，就是讓「完全平均」對應到 1，不受專家數影響。（注意：1 是「完全平均」時的值，並不保證是最小值；在一些特殊的分配下 $E\sum f_iP_i$ 可以略小於 1。它是一個推向平均的「力」，不是精確的平均度量。）
+
+\begin{derivbox}[這個 loss 怎麼把 token 推開]
+$f_i$ 是「數有幾個 token 選了 $i$」，來自 argmax，不能微分。梯度只能從 $P_i$ 流回路由器：
+\[
+\frac{\partial\mathcal{L}_{\text{aux}}}{\partial P_i}=\alpha E f_i
+\]
+也就是：負擔越重的專家（$f_i$ 越大），它的平均機率 $P_i$ 受到的「往下壓」越大。上面的例子裡，對 $P$ 的壓力是專家 1 $3.0\alpha$、專家 3 $1.0\alpha$、專家 2 和 4 是 0。
+
+但機率是 softmax 算出來的，彼此綁在一起（總和是 1）。再往回推到路由器的分數 $z_{t,j}=(xW_r)_j$，用第 5 課 softmax 的偏微分 $\partial p_{t,i}/\partial z_{t,j}=p_{t,i}(\delta_{ij}-p_{t,j})$：
+\[
+\frac{\partial\mathcal{L}_{\text{aux}}}{\partial z_{t,j}}=\frac{\alpha E}{n}\sum_i f_i\,p_{t,i}(\delta_{ij}-p_{t,j})=\frac{\alpha E}{n}\,p_{t,j}\Big(f_j-\sum_i f_i\,p_{t,i}\Big)
+\]
+括號裡是「專家 $j$ 的負擔」減去「這個 token 眼中的平均負擔」。所以真正被壓低分數的，是\textbf{負擔高於平均}的專家；負擔低於平均的反而被拉高。在上面的例子裡，專家 1 的分數被壓低，專家 2、3、4 的分數都上升（專家 3 雖然對 $P$ 有壓力，但它的負擔 0.25 低於平均，整體仍被拉高）。下次這些 token 就比較可能被分給其他專家。
+
+為什麼要 $f$ 乘 $P$？$f_i$ 不能微分，模型沒辦法直接從它學。只用 $P$ 的話（例如 loss 取 $\sum_i P_i^2$），路由器可以讓每個 token 的機率都很平均、卻總是選同一個（argmax 仍偏向一邊）。兩者相乘，用 $f$ 決定「誰該被壓」、用 $P$ 提供「怎麼壓」的梯度。
+\end{derivbox}
+
+\begin{warnbox}[$\alpha$ 不能太大]
+輔助 loss 跟主要目標（猜下一個字）是在拉扯的：主要目標希望每個 token 去最適合的專家，輔助 loss 希望大家平均分。$\alpha$ 太大，路由器會為了平均而亂分，專家學不到專長；太小則擋不住崩塌。這也是 DeepSeek-V3 改用「不加 loss、直接在路由分數上加一個依負載調整的偏移量」的動機：只影響選誰，不干擾主要目標的梯度。
+\end{warnbox}
+
+\subsection{容量與丟棄}
+分散式訓練時，每個專家通常在固定的 GPU 上，要預先配置好緩衝區。GShard 與 Switch 設定每個專家最多收
+\[
+\text{capacity}=\text{capacity factor}\times\frac{\text{token 數}}{E}
+\]
+個 token（capacity factor 例如 1.25）。例如 1024 個 token、$E=4$、capacity factor 1.25，每個專家最多收 $1.25\times1024/4=320$ 個；如果有 400 個 token 搶同一個專家，就有 80 個被丟棄。超過的 token \textbf{被丟棄}：不經過任何專家，只靠殘差連接把原本的向量傳下去。輔助 loss 越有效，被丟的越少。MiniMind 是單機實作，用迴圈逐一處理每個專家（第 6.3 節），沒有容量限制，也不丟 token。
+
+\section{梯度：選擇不能微分}
+
+\subsection{問題}
+「選分數最大的那個」（argmax、top-$k$）是一個跳躍的函數：分數稍微改一點，選擇要嘛不變（導數 0），要嘛突然跳到另一個專家（導數不存在）。所以路由器的學習訊號只能從\textbf{權重 $w_i$} 來：$y=\sum w_i\,\mathrm{FFN}_i(x)$，$w_i$ 由 $p_i$ 決定，$p_i$ 由路由器決定。
+
+\subsection{Top-1 的麻煩}
+如果 $k\ge2$ 且把權重重新正規化，$w_i=p_i/\sum_{j\in\mathcal{T}}p_j$ 仍然跟 $p$ 有關，梯度可以流回去。但 $k=1$ 時，重新正規化變成 $w=p_i/p_i=1$——\textbf{常數}，對 $p$ 的導數是 0，路由器完全收不到主要 loss 的訊號（只剩輔助 loss）。
+
+Switch Transformer 的做法是不正規化，直接用 $w=p_i$：輸出是 $p_i\,\mathrm{FFN}_i(x)$。梯度可以流，但輸出的大小被 $p_i$ 縮放了（例如 $p_i=0.4$ 時只剩 4 成）。
+
+\subsection{MiniMind 的直通技巧}
+MiniMind 想要「前向時權重是 1（輸出不被縮放），反向時又有對 $p$ 的梯度」。做法是：
+\[
+w=p-\mathrm{sg}(p)+1
+\]
+$\mathrm{sg}$ 是 stop-gradient，PyTorch 寫成 \code{detach()}：它回傳一個\textbf{數值相同}、但跟計算圖切斷的張量，反向時被當作常數、梯度不會從它往回傳。小例子：\code{p} 是需要梯度的張量，值 0.37；\code{b = p.detach()} 的值也是 0.37，但 \code{p - b + 1} 對 \code{p} 微分，只有第一項的 \code{p} 會貢獻，結果是 1。
+\begin{itemize}
+  \item \textbf{前向}：$p-p+1=1$。輸出就是 $\mathrm{FFN}_i(x)$，沒被縮放。
+  \item \textbf{反向}：$\mathrm{sg}(p)$ 和 1 都是常數，$\partial w/\partial p=1$。
+\end{itemize}
+這種「前向用一個值、反向假裝是另一個函數」的技巧叫 \textbf{straight-through estimator}（直通估計）。
+
+\begin{derivbox}[路由器收到什麼訊號]
+輸出 $y=w\cdot\mathrm{FFN}_i(x)$，設 loss 對 $y$ 的梯度是 $g$（一個 $C$ 維向量）。則
+\[
+\frac{\partial\mathcal{L}}{\partial p_i}=\frac{\partial\mathcal{L}}{\partial w}\cdot\frac{\partial w}{\partial p_i}=\big(g\cdot\mathrm{FFN}_i(x)\big)\times1
+\]
+$g\cdot\mathrm{FFN}_i(x)$ 的意思是：「如果把專家 $i$ 的輸出再放大一點點，loss 會怎麼變」。如果放大它會讓 loss 下降（內積為負），梯度下降就會調整路由器的權重 $W_r$，讓 $p_i$ \textbf{提高}——路由器學到「這個 token 交給專家 $i$ 是對的，下次更有信心」；反之就降低 $p_i$，下次可能換別的專家。這跟 Switch 用 $w=p_i$ 時路由器收到的訊號形式相同，只是前向的輸出沒有被 $p_i$ 縮小。注意這個訊號本身就會造成 4.1 節的「富者越富」：被選中的專家越好用，就越被選中。這正是為什麼還需要輔助 loss 來拉住它。
+\end{derivbox}
+
+\begin{warnbox}[為什麼不能寫成 $p/p$]
+$p/p$ 的數值也是 1，但它對 $p$ 的導數是 $\frac{1}{p}-\frac{p}{p^2}=0$。直通寫法的關鍵是減掉的那個 $p$ 被 \code{detach} 了，所以只有加的那個 $p$ 貢獻梯度。lab 第 3 題會實測兩種寫法的差別。
+\end{warnbox}
+
+\section{對照 MiniMind 程式碼}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 程式碼怎麼做 \\
+\midrule
+開關與設定（$E=4$、$k=1$、$\alpha$） & 41–45 & \code{num\_experts}、\code{num\_experts\_per\_tok}、\code{router\_aux\_loss\_coef} \\
+用 MoE 取代 FFN & 189 & \code{use\_moe} 時換成 \code{MOEFeedForward} \\
+路由器 $W_r$ & 152 & \code{nn.Linear(768, 4, bias=False)} \\
+$E$ 個專家 & 153 & \code{nn.ModuleList} 裝 4 個 \code{FeedForward} \\
+$p=\mathrm{softmax}(xW_r)$ & 159 & \\
+top-$k$ & 160 & \code{torch.topk} \\
+$k\ge2$：重新正規化 & 162–163 & \\
+$k=1$：直通技巧 & 165–166 & $w=p-\mathrm{sg}(p)+1$ \\
+$y=\sum w_i\mathrm{FFN}_i(x)$ & 167–173 & 逐一專家處理分到的 token \\
+DDP 的小補丁 & 174–175 & 沒分到 token 的專家也參與計算圖 \\
+輔助 loss $\alpha E\sum f_iP_i$ & 176–180 & \\
+加總各層的輔助 loss & 236 & \\
+加進總 loss & \code{trainer/train\_pretrain.py} 35 & \code{loss = res.loss + res.aux\_loss} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{設定（第 41–45 行）與替換（第 189 行）}
+預設 \code{num\_experts=4}、\code{num\_experts\_per\_tok=1}（top-1）、\code{moe\_intermediate\_size} 等於 dense 的 2432、\code{norm\_topk\_prob=True}、\code{router\_aux\_loss\_coef=5e-4}。第 189 行：\code{use\_moe} 為真時，block 的 \code{mlp} 從 \code{FeedForward} 換成 \code{MOEFeedForward}，其他都不變。訓練時加 \code{--use\_moe 1}（\code{train\_pretrain.py} 第 92 行）。
+
+\subsection{路由與 top-$k$（第 152–166 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=152]{python}
+        self.gate = nn.Linear(config.hidden_size, config.num_experts, bias=False)
+        self.experts = nn.ModuleList([FeedForward(config, intermediate_size=config.moe_intermediate_size) for _ in range(config.num_experts)])
+\end{minted}
+第 152 行是路由器 $W_r$（數學上 $768\times4$；\code{nn.Linear} 存成 \code{(4, 768)}，第 3 課），第 153 行是 4 個專家，每個都是第 5 課的 SwiGLU \code{FeedForward}。（第 154 行的 \code{act\_fn} 沒有被用到，每個專家自己有激活函數。）
+
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=157]{python}
+        batch_size, seq_len, hidden_dim = x.shape
+        x_flat = x.view(-1, hidden_dim)
+        scores = F.softmax(self.gate(x_flat), dim=-1)
+        topk_weight, topk_idx = torch.topk(scores, k=self.config.num_experts_per_tok, dim=-1, sorted=False)
+        if self.config.norm_topk_prob:
+            if self.config.num_experts_per_tok > 1:
+                topk_weight = topk_weight / (topk_weight.sum(dim=-1, keepdim=True) + 1e-20)
+            else:
+                top1 = torch.topk(F.softmax(self.gate(x_flat.detach()), dim=-1), k=1, dim=-1, sorted=False)[0]
+                topk_weight = top1 - top1.detach() + 1.0 # k=1: 1.0 forward on purpose, gradient via straight-through
+\end{minted}
+\begin{itemize}
+  \item 第 158 行：把 \code{(B,T,768)} 攤平成 \code{(B·T, 768)}。MoE 對每個 token 獨立處理，不在乎它在哪一句、哪個位置，所以「token」就是這裡的一列。
+  \item 第 159 行：$p=\mathrm{softmax}(xW_r)$，\code{scores} 是 \code{(N, 4)}。
+  \item 第 160 行：top-$k$，\code{topk\_idx} 是 \code{(N, 1)}：每個 token 選中的專家編號。
+  \item 第 162–163 行：$k\ge2$ 時的重新正規化（2.3 節手算）。MiniMind 預設 $k=1$，不會走這裡。
+  \item 第 165–166 行：$k=1$ 的直通技巧（5.3 節）。注意第 165 行用 \code{x\_flat.detach()} \textbf{重新}算了一次路由分數：所以主 loss 經由這條路的梯度只會流進路由器的權重 $W_r$，不會經由路由器再流回 $x$（主 loss 對 \code{x} 的梯度只從專家那條路回去；輔助 loss 用的是第 159 行沒有 detach 的 \code{scores}，它的梯度仍會經由路由器流回 \code{x}）。第 166 行就是 $w=p-\mathrm{sg}(p)+1$。
+\end{itemize}
+
+\subsection{把 token 交給專家（第 167–175 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=167]{python}
+        y = torch.zeros_like(x_flat)
+        for i, expert in enumerate(self.experts):
+            mask = (topk_idx == i)
+            if mask.any():
+                token_idx = mask.any(dim=-1).nonzero().flatten()
+                weight = topk_weight[mask].view(-1, 1)
+                y.index_add_(0, token_idx, (expert(x_flat[token_idx]) * weight).to(y.dtype))
+            elif self.training:
+                y[0, 0] += 0 * sum(p.sum() for p in expert.parameters())
+\end{minted}
+這就是 $y=\sum_{i\in\mathcal{T}}w_i\,\mathrm{FFN}_i(x)$，只是換了個方向算：不是「對每個 token 找它的專家」，而是「對每個專家，把分給它的 token 一次處理完」（一次矩陣乘法比較有效率）。
+先用小例子看這幾個 PyTorch 操作：5 個 token，\code{topk\_idx} 是 \code{[[1],[0],[1],[2],[1]]}，現在處理專家 $i=1$：
+\begin{itemize}
+  \item \code{mask = (topk\_idx == 1)} 是 \code{[[T],[F],[T],[F],[T]]}（布林張量，跟 \code{topk\_idx} 同形狀）。
+  \item \code{mask.any(dim=-1)} 是 \code{[T,F,T,F,T]}；\code{.nonzero()} 找出 True 的位置 \code{[[0],[2],[4]]}；\code{.flatten()} 變成 \code{[0,2,4]}——選了專家 1 的 token 編號。
+  \item \code{topk\_weight[mask]} 用布林遮罩取值：只取出 True 位置的那 3 個權重。
+  \item \code{expert(x\_flat[[0,2,4]])} 一次算 3 個 token，得到 3 列；\code{y.index\_add\_(0, [0,2,4], 結果)} 把這 3 列分別加到 \code{y} 的第 0、2、4 列。
+\end{itemize}
+對照程式碼：
+\begin{itemize}
+  \item 第 169 行：\code{mask} 標出哪些 token 選了專家 $i$。
+  \item 第 171 行：這些 token 的列號。第 172 行：它們對應的權重 $w_i$（$k=1$ 時就是 1，但帶著直通梯度）。
+  \item 第 173 行：只把這些 token 送進專家 $i$（\textbf{沒選它的 token 完全不算}，這就是省運算的地方），乘上權重，再用 \code{index\_add\_} 加回 \code{y} 的對應列。$k\ge2$ 時一個 token 會被好幾個專家各加一次，正好是加權和。
+  \item 第 174–175 行：某個專家這個 batch 一個 token 都沒分到時，它的參數不在計算圖裡。多 GPU 訓練（DDP，第 10 課）要求每個參數都要有梯度，否則會報錯。這行把它的參數乘 0 加進去：數值不變，但讓它「參與」了計算圖，梯度是 0。
+\end{itemize}
+
+\subsection{輔助 loss（第 176–180 行、第 236 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=176]{python}
+        if self.training and self.config.router_aux_loss_coef > 0:
+            load = F.one_hot(topk_idx, self.config.num_experts).float().mean(0)
+            self.aux_loss = (load * scores.mean(0)).sum() * self.config.num_experts * self.config.router_aux_loss_coef
+\end{minted}
+\begin{itemize}
+  \item 第 177 行：\code{F.one\_hot(topk\_idx, 4)} 把每個 token 的選擇變成 one-hot（例如選專家 1 就是 $(1,0,0,0)$），形狀是 \code{(n, k, 4)}；對 token 取平均（\code{mean(0)}）得到 \code{(k, 4)}，$k=1$ 時就是一列 $f$。
+  \item 第 178 行：\code{scores.mean(0)} 是 $P_i$；\code{(load * scores.mean(0)).sum()} 是 $\sum f_iP_i$；再乘 $E$ 和 $\alpha$。一字不差就是 4.2 節的公式。\code{load} 來自 \code{one\_hot}，本來就沒有梯度，跟推導框說的一樣：梯度只從 $P$ 流。
+  \item 第 236 行（\code{MiniMindModel.forward}）：把 8 層的 \code{aux\_loss} 加總，回傳給上層。\code{train\_pretrain.py} 第 35 行把它加到主要 loss 上：\code{loss = res.loss + res.aux\_loss}。所以訓練記錄裡的 aux loss 是 8 層的總和，完全平均時約為 $8\times5\times10^{-4}=4\times10^{-3}$。
+\end{itemize}
+
+\section{實作}
+\code{lab.ipynb} 共 5 題：
+\begin{enumerate}
+  \item 只用設定值算出總參數與啟用參數，跟實際模型比對（2.4 節）。
+  \item 不呼叫模組，手寫 top-1 MoE 的前向（6.2–6.3 節）。
+  \item 驗證直通技巧：數值是 1、梯度是 1；路由器在只有主 loss 時也收得到梯度；$p/p$ 寫法收不到（5.3 節）。
+  \item 手算輔助 loss 並跟模組比對；驗證「完全平均是 $\alpha$、全部崩塌是 $4\alpha$」（4.2 節）。
+  \item 觀察各專家分到幾個 token，以及偏好某個專家時輔助 loss 怎麼變（4.1 節）。
+\end{enumerate}
+
+\section{習題}
+\begin{enumerate}
+  \item MiniMind MoE 版如果改成 8 個專家、top-2，總參數和啟用參數各是多少？
+  \item 用 4.2 節的公式算：$E=4$，8 個 token 平均分給 4 個專家（每個 2 個），但每個 token 的路由機率都是 $(0.7,0.1,0.1,0.1)$（明明大家都偏好專家 1，卻因為某種原因被平均分配）。$\sum f_iP_i$ 乘 $E$ 是多少？這說明了什麼？
+  \item 為什麼 $f_i$ 不能微分？如果 loss 只用 $\sum P_i^2$，路由器可能學出什麼「作弊」的行為？
+  \item $k=1$ 時，Switch 的 $w=p_i$ 跟 MiniMind 的直通技巧，前向輸出差在哪裡？路由器收到的梯度呢？
+  \item 推理時一次只生成 1 個 token（batch 為 1），MoE 能省到「運算」嗎？能省到「從記憶體讀權重」嗎？（提示：第 8 課第 1 節）
+  \item 為什麼第 165 行要對 \code{x\_flat.detach()} 重新算路由分數，而不是直接用第 159 行的 \code{scores}？如果直接用，主 loss 的梯度會多流到哪裡？
+  \item 共享專家（DeepSeekMoE）想解決什麼問題？用醫院的比喻說明。
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Jacobs, Jordan, Nowlan, Hinton, \emph{Adaptive Mixtures of Local Experts}, 1991.
+  \item Shazeer et al., \emph{Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer}, 2017.
+  \item Lepikhin et al., \emph{GShard: Scaling Giant Models with Conditional Computation and Automatic Sharding}, 2020.
+  \item Fedus, Zoph, Shazeer, \emph{Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity}, 2021.——本課輔助 loss 的出處。
+  \item Zoph et al., \emph{ST-MoE: Designing Stable and Transferable Sparse Expert Models}, 2022.——訓練穩定性（router z-loss）。
+  \item Jiang et al., \emph{Mixtral of Experts}, 2024.
+  \item Dai et al., \emph{DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models}, 2024；DeepSeek-AI, \emph{DeepSeek-V3 Technical Report}, 2024.
+  \item Bengio, Léonard, Courville, \emph{Estimating or Propagating Gradients Through Stochastic Neurons for Conditional Computation}, 2013.——straight-through estimator。
+\end{itemize}
+
+\end{document}

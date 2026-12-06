@@ -1,0 +1,307 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+\renewcommand{\lecturechapter}{第 4 章 進階訓練}
+
+\begin{document}
+\makelecturetitle{14}{偏好對齊與 DPO}{從人類的「比較好／比較差」學習：RLHF、Bradley–Terry 與 DPO 的推導}{7–9 小時}
+
+\begin{goals}
+  \item 說得出 SFT 為什麼不夠，以及「偏好資料」多提供了什麼
+  \item 理解 RLHF 的三階段流程，以及 Bradley–Terry 模型怎麼把「比較」變成機率
+  \item 理解 RLHF 的目標「獎勵 − $\beta$·KL」，以及 KL 項的作用
+  \item \textbf{完整推導 DPO}：最佳策略的封閉形式 → 把獎勵用策略表示 → 代回 Bradley–Terry → DPO loss
+  \item 理解 DPO 的梯度在做什麼，並認識 IPO、KTO、ORPO、SimPO 等變體
+  \item 逐行對照 \code{DPODataset} 與 \code{train\_dpo.py}
+\end{goals}
+
+\textbf{先修}：第 11 課（SFT、loss mask、SFT 的極限）、第 13 課（KL 散度）、第 3 課（sigmoid）、第 5 課（機率的鏈鎖律）。
+
+\section{問題：只會模仿，不知道什麼比較好}
+
+\subsection{SFT 缺的是「比較」}
+第 11 課 4.2 節說過：SFT 只看「好的示範」，從不告訴模型「這樣答比較差」。但很多時候，好與壞的差別很細微：
+\begin{itemize}
+  \item 兩個答案都正確，一個簡潔清楚，一個囉嗦。
+  \item 兩個答案都流暢，一個誠實地說「我不確定」，一個瞎掰。
+  \item 使用者要求做有害的事，一個委婉拒絕，一個照做。
+\end{itemize}
+而且對人來說，\textbf{判斷哪個比較好，比親手寫出最好的答案容易得多}——就像評審不需要會唱歌，也能分辨兩位歌手誰唱得好。
+
+這種讓模型的行為符合人的期望的工作，就是第 11 課說的「對齊」。\textbf{偏好資料}就是這樣的比較：同一個問題 $x$，兩個回答，一個被選中（chosen，$y_w$，w 代表 win），一個被拒絕（rejected，$y_l$，l 代表 lose）。這一課要回答：怎麼從這種資料學習。
+
+\section{RLHF：先學一個評分員，再用強化學習}
+
+\textbf{強化學習}（第 15 課的主題）的白話：模型自己試、拿到分數、往高分的方向調整——像訓練小狗，做對動作就給零食。\textbf{RLHF}（Reinforcement Learning from Human Feedback，從人類回饋的強化學習）分三階段：
+\begin{enumerate}
+  \item \textbf{SFT}：先用示範資料微調（第 11 課）。
+  \item \textbf{訓練獎勵模型}：用偏好資料訓練一個「評分員」模型，給任何回答打一個分數。
+  \item \textbf{強化學習}：讓模型生成回答、獎勵模型打分，用 PPO 演算法（第 15 課）提高高分回答的機率，同時不要離 SFT 模型太遠。
+\end{enumerate}
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,b/.style={draw,rounded corners=2pt,minimum height=8mm,align=center,fill=accent!12}]
+  \node[b] (a) at (0,0) {SFT\\示範資料};
+  \node[b] (b) at (4,0) {獎勵模型\\偏好資料};
+  \node[b] (c) at (8,0) {強化學習（PPO）\\模型自己生成、打分};
+  \draw[-{Stealth}] (a) -- (b); \draw[-{Stealth}] (b) -- (c);
+\end{tikzpicture}
+\end{center}
+
+\begin{histbox}[從人類偏好學習]
+Christiano 等人（2017）在機器人與遊戲任務上，讓人類比較兩段行為的好壞，訓練出一個獎勵模型，再用強化學習最佳化。Ziegler 等人（2019）、Stiennon 等人（2020）已經把它用在語言模型的續寫與摘要；InstructGPT（Ouyang 等, 2022）把整套流程擴展到通用的指令遵循，成為 ChatGPT 的基礎。
+\end{histbox}
+
+\subsection{Bradley–Terry 模型：把比較變成機率}
+\textbf{一句話}：每個回答有一個隱藏的「分數」，分數差越大，人越可能選高分的那個。
+
+1952 年 Bradley 與 Terry 提出一個比較模型。下棋的 Elo 等級分是同樣的想法：兩位棋手等級分差 200 分，高分者大約有 76\% 的機率贏（Elo 用 10 為底、每 400 分一個刻度，跟下式只差在刻度）。回答 $y$ 有分數 $r(x,y)$，人覺得 $y_w$ 比 $y_l$ 好（記作 $y_w\succ y_l$）的機率是
+\[
+P(y_w\succ y_l\mid x)=\frac{e^{r(x,y_w)}}{e^{r(x,y_w)}+e^{r(x,y_l)}}=\sigma\big(r(x,y_w)-r(x,y_l)\big)
+\]
+$\sigma(u)=1/(1+e^{-u})$ 是 sigmoid（第 3 課）：它把任何實數壓進 0 到 1，$\sigma(0)=0.5$，越大越接近 1、越小越接近 0。第二個等號：分子分母同除以 $e^{r(x,y_w)}$，得 $1/(1+e^{-(r_w-r_l)})$。注意\textbf{只跟分數差有關}：所有分數同時加一個常數，機率不變。
+
+\textbf{手算}：$r_w=2$、$r_l=1$，$P=\sigma(1)\approx0.73$；分數一樣時 $P=\sigma(0)=0.5$，等於丟銅板。
+
+\textbf{獎勵模型的訓練}：讓模型（參數記作 $\phi$）輸出一個分數 $r_\phi(x,y)$，最大化偏好資料的機率，loss 是
+\[
+\mathcal{L}_{\text{RM}}=-\log\sigma\big(r_\phi(x,y_w)-r_\phi(x,y_l)\big)
+\]
+這是一個二元分類，正確答案永遠是「chosen 贏」，loss 就是 $-\log(\text{正確答案的機率})$——跟第 4 課的交叉熵是同一個式子。
+
+\subsection{RLHF 的目標}
+有了獎勵模型，要訓練的模型叫\textbf{策略}（policy，強化學習的用語：給定情況，決定怎麼行動；這裡就是給定問題，決定寫出什麼回答的機率分布），記作 $\pi_\theta$。它想要最大化
+\[
+\max_{\pi_\theta}\ \mathbb{E}_{x}\Big[\ \mathbb{E}_{y\sim\pi_\theta(\cdot\mid x)}\big[r(x,y)\big]-\beta\,\mathrm{KL}\big(\pi_\theta(\cdot\mid x)\,\big\|\,\pi_{\text{ref}}(\cdot\mid x)\big)\Big]
+\]
+讀法：從題庫抽一題 $x$，讓模型自己寫一個回答 $y$（$y\sim\pi_\theta(\cdot\mid x)$ 讀作「$y$ 從 $\pi_\theta$ 給 $x$ 的分布中抽出」，$\cdot$ 代表「所有可能的回答」），看平均分數；再扣掉 KL 項。（這個 KL 是 $\mathrm{KL}(\pi_\theta\|\pi_{\text{ref}})$，第 13 課所說的「反向 KL」方向。）
+$\pi_{\text{ref}}$ 是\textbf{參考模型}，通常就是 SFT 完的模型，凍結不動。
+\begin{itemize}
+  \item 第一項：生成的回答，平均分數越高越好。
+  \item 第二項：不要離參考模型太遠（KL 散度，第 13 課）。$\beta$ 控制拉得多緊。
+\end{itemize}
+\textbf{為什麼需要 KL 項？}獎勵模型只是一個不完美的評分員。如果放任模型拚命追高分，它會找到評分員的漏洞——例如發現「越長的回答分數越高」，就開始寫又臭又長的廢話；這叫 \textbf{reward hacking}（第 15 課也會談到）。KL 項把模型拴在 SFT 模型附近，只做適度的調整，也保住語言能力。
+
+\textbf{RLHF 的麻煩}：訓練時要同時放策略、參考模型、獎勵模型，PPO 還需要一個價值模型（critic，第 15 課），共四個模型；強化學習本身也不穩定、超參數敏感。能不能跳過獎勵模型和強化學習？
+
+\section{DPO：把強化學習變成分類}
+Rafailov 等人（2023）的論文標題是 \emph{Direct Preference Optimization: Your Language Model is Secretly a Reward Model}。RLHF 的目標有一個\textbf{封閉形式的解}（可以直接寫出答案的公式，不必一步步迭代去找），這在之前的研究就已知道；DPO 的關鍵觀察是：把獎勵改用策略表示之後，整件事可以變成一個簡單的\textbf{分類} loss——每一對資料都是一道「哪個比較好」的二選一題。路線圖：
+\begin{center}\small
+RLHF 目標 $\ \to\ $ ①最佳策略 $\pi^*$ $\ \to\ $ ②獎勵用 $\pi^*$ 表示 $\ \to\ $ ③代入 Bradley–Terry（$Z$ 消掉）$\ \to\ $ ④DPO loss
+\end{center}
+
+\begin{derivbox}[第 1 步：RLHF 目標的最佳解]
+固定一個問題 $x$，省略 $x$ 不寫。這裡先做一個假設：模型夠大，什麼分布都表達得出來，所以可以對\textbf{所有}回答的分布 $\pi(y)$ 最大化
+\[
+J(\pi)=\sum_y\pi(y)\,r(y)-\beta\sum_y\pi(y)\log\frac{\pi(y)}{\pi_{\text{ref}}(y)}
+\]
+把兩項合併，並把 $r(y)$ 寫成 $\beta\log e^{r(y)/\beta}$：
+\[
+J(\pi)=-\beta\sum_y\pi(y)\Big[\log\frac{\pi(y)}{\pi_{\text{ref}}(y)}-\log e^{r(y)/\beta}\Big]=-\beta\sum_y\pi(y)\log\frac{\pi(y)}{\pi_{\text{ref}}(y)\,e^{r(y)/\beta}}
+\]
+定義 $Z=\sum_y\pi_{\text{ref}}(y)e^{r(y)/\beta}$（一個跟 $\pi$ 無關的常數，作用跟 softmax 的分母一樣：讓機率加起來等於 1，叫歸一化常數），以及一個合法的機率分布
+\[
+\pi^*(y)=\frac{1}{Z}\,\pi_{\text{ref}}(y)\,e^{r(y)/\beta}
+\]
+則分母 $\pi_{\text{ref}}(y)e^{r(y)/\beta}=Z\,\pi^*(y)$，代入：
+\[
+J(\pi)=-\beta\sum_y\pi(y)\log\frac{\pi(y)}{Z\,\pi^*(y)}=-\beta\sum_y\pi(y)\log\frac{\pi(y)}{\pi^*(y)}+\beta\log Z\underbrace{\sum_y\pi(y)}_{=1}=-\beta\,\mathrm{KL}(\pi\,\|\,\pi^*)+\beta\log Z
+\]
+$\beta\log Z$ 是常數；KL $\ge0$ 且只有 $\pi=\pi^*$ 時為 0（第 13 課）。所以 $J$ 在 $\pi=\pi^*$ 時最大：
+\[
+\boxed{\ \pi^*(y\mid x)=\frac{1}{Z(x)}\,\pi_{\text{ref}}(y\mid x)\,\exp\!\Big(\frac{r(x,y)}{\beta}\Big)\ }
+\]
+直覺：最佳策略就是「參考模型的機率，依獎勵加權」。獎勵高的回答被放大 $e^{r/\beta}$ 倍；$\beta$ 越小，放大得越劇烈。
+
+\textbf{手算}：三個回答，$\pi_{\text{ref}}=(0.5,0.3,0.2)$、獎勵 $r=(0,1,2)$。
+\begin{center}\small
+\begin{tabular}{lc}
+\toprule
+$\beta$ & $\pi^*$ \\
+\midrule
+10（拉得很緊） & $(0.465,\ 0.308,\ 0.227)$，幾乎還是 $\pi_{\text{ref}}$ \\
+1 & $(0.179,\ 0.292,\ 0.529)$，$Z\approx2.79$ \\
+0.5（放手） & $(0.037,\ 0.163,\ 0.801)$，集中到最高分 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{derivbox}
+
+\begin{derivbox}[第 2 步：反過來，用策略表示獎勵]
+對上式取對數、移項：
+\[
+r(x,y)=\beta\log\frac{\pi^*(y\mid x)}{\pi_{\text{ref}}(y\mid x)}+\beta\log Z(x)
+\]
+獎勵可以完全用「最佳策略與參考模型的機率比」表示，只差一個只跟 $x$ 有關的 $\beta\log Z(x)$。麻煩的是 $Z(x)$ 要對所有可能的回答加總：詞表 6400 個字、回答長 1000 個字，可能的回答大約有 $6400^{1000}$ 種，根本算不出來。
+\end{derivbox}
+
+\begin{derivbox}[第 3 步：代回 Bradley–Terry，$Z$ 消掉了]
+Bradley–Terry 只看兩個回答的\textbf{分數差}。同一個問題 $x$ 的兩個回答，$\beta\log Z(x)$ 完全一樣，相減就消掉：
+\[
+r(x,y_w)-r(x,y_l)=\beta\log\frac{\pi^*(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}-\beta\log\frac{\pi^*(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}
+\]
+所以人類偏好的機率可以\textbf{只用策略}寫出來，完全不需要獎勵模型：
+\[
+P(y_w\succ y_l\mid x)=\sigma\Big(\beta\log\frac{\pi^*(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}-\beta\log\frac{\pi^*(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\Big)
+\]
+\end{derivbox}
+
+\begin{derivbox}[第 4 步：DPO loss]
+反過來想：\textbf{任何}一個模型 $\pi_\theta$，都可以定義一個獎勵 $\hat r_\theta(x,y)=\beta\log\frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$；在這個獎勵之下，由第 1 步，$\pi_\theta$ 剛好就是最佳策略（$Z=1$）。所以「找一個最符合偏好資料的獎勵」就等於「找一個 $\pi_\theta$」——獎勵模型和策略是同一個東西。在這一族獎勵上，照第 2 節訓練獎勵模型的方式最大化偏好資料的機率（取負對數）：
+\[
+\boxed{\ \mathcal{L}_{\text{DPO}}=-\log\sigma\Big(\beta\Big[\underbrace{\log\frac{\pi_\theta(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}}_{\text{chosen 的對數機率比}}-\underbrace{\log\frac{\pi_\theta(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}}_{\text{rejected 的對數機率比}}\Big]\Big)\ }
+\]
+訓練 $\pi_\theta$ 讓這個 loss 變小，就等於同時「學獎勵模型」和「做 RLHF」：$\hat r_\theta$ 就是模型\textbf{隱含}的獎勵——這就是標題「你的語言模型其實是一個獎勵模型」的意思。（這個等價需要「模型什麼分布都表達得出來」的假設；實務上 DPO 只用固定的偏好資料、不讓模型自己生成新的回答——強化學習的用語叫 off-policy，第 15 課——跟 PPO 式的 RLHF 結果不一定相同。）
+\end{derivbox}
+
+\subsection{怎麼算一整個回答的機率}
+$\pi_\theta(y\mid x)$ 是「整個回答」的機率。由第 5 課的鏈鎖律，它是每個字的條件機率相乘，取對數就是相加：
+\[
+\log\pi_\theta(y\mid x)=\sum_{t=1}^{m}\log\pi_\theta(y_t\mid x,y_{<t})
+\]
+跟第 11 課 SFT 一樣，只在\textbf{回答}的 token 上計算（用 loss mask），只是這裡是\textbf{加總}對數機率，不是平均交叉熵。例如回答有 3 個 token，機率分別是 0.5、0.4、0.8，則 $\log\pi=\ln0.5+\ln0.4+\ln0.8\approx-1.83$。（有趣的是：chosen 和 rejected 的問題完全相同，就算把問題的 token 也算進去，它在兩邊的對數機率比也會相減抵消；mask 主要是為了乾淨。）
+
+\subsection{手算}
+\begin{itemize}
+  \item \textbf{剛開始訓練時}：$\pi_\theta=\pi_{\text{ref}}$（兩者從同一份 SFT 權重開始），兩個對數機率比都是 0，$\mathcal{L}=-\log\sigma(0)=\ln2\approx0.693$。（lab 第 3 題會驗證。）
+  \item \textbf{訓練一段時間後}：假設 chosen 的對數機率比變成 $+2$（模型比參考模型更喜歡它）、rejected 變成 $-1$，$\beta=0.15$：括號裡是 $2-(-1)=3$，乘 $\beta$ 得 $0.45$，$\mathcal{L}=-\log\sigma(0.45)\approx0.493$。
+  \item \textbf{排錯時}：chosen $-1$、rejected $+1$，括號 $-2$，乘 $\beta$ 得 $-0.3$，$\mathcal{L}=-\log\sigma(-0.3)\approx0.854$，比 $\ln2$ 還大。
+\end{itemize}
+
+\subsection{梯度在做什麼}
+
+\begin{derivbox}[DPO 的梯度]
+令 $u=\hat r_w-\hat r_l$（$\hat r_w$、$\hat r_l$ 是 chosen、rejected 的隱含獎勵 $\hat r_\theta$）。先算兩個小事實：$\log\sigma(u)=-\log(1+e^{-u})$，微分得 $\frac{e^{-u}}{1+e^{-u}}=1-\sigma(u)$；而 $1-\sigma(u)=\frac{e^{-u}}{1+e^{-u}}=\frac{1}{e^{u}+1}=\sigma(-u)$。所以 $\frac{d}{du}\big[-\log\sigma(u)\big]=-\sigma(-u)$：
+\[
+\nabla_\theta\mathcal{L}_{\text{DPO}}=-\beta\,\sigma(\hat r_l-\hat r_w)\,\Big[\nabla_\theta\log\pi_\theta(y_w\mid x)-\nabla_\theta\log\pi_\theta(y_l\mid x)\Big]
+\]
+梯度下降走梯度的反方向，所以：
+\begin{itemize}
+  \item 方括號：\textbf{提高} chosen 的機率、\textbf{降低} rejected 的機率。
+  \item 前面的權重 $\sigma(\hat r_l-\hat r_w)$：\textbf{隱含獎勵}越是排錯（$\hat r_l$ 比 $\hat r_w$ 大），權重越接近 1、學得越用力；已經排對、差距夠大的，權重趨近 0，幾乎不再推。例如 $\hat r_w-\hat r_l=-2$ 時權重 $\sigma(2)\approx0.88$；$+2$ 時只有 $0.12$。這像一個自動調整的「錯題本」。（注意看的是相對於參考模型的隱含獎勵，不是 $\pi_\theta$ 本身覺得哪個機率高：剛開始時兩者都是 0，權重一律是 0.5。）
+\end{itemize}
+\end{derivbox}
+
+\begin{warnbox}[DPO 只在乎「差距」]
+DPO 的 loss 只跟兩個對數機率比的\textbf{差}有關。只要差距拉大，loss 就會下降——即使 chosen 和 rejected 的機率\textbf{都下降}，只要 rejected 降得更多。例如 $\beta=0.1$，chosen 的對數機率比 $-1$、rejected 的 $-3$（兩者都比參考模型低），loss $=-\log\sigma(0.2)\approx0.598$，仍比 $\ln2$ 小。實驗上確實常觀察到 chosen 的機率也跟著下降（有研究稱為 likelihood displacement）。這也提醒我們：DPO 訓練時要盯著生成品質，不能只看 loss。
+\end{warnbox}
+
+\subsection{$\beta$ 的角色}
+$\beta$ 來自 RLHF 目標裡的 KL 項係數：$\beta$ 大，代表很在意不要離參考模型太遠；$\beta$ 小，代表放手讓模型追偏好（3 節第 1 步的手算表）。在 DPO 的 loss 裡，$\beta$ 乘在對數機率比外面，決定「差多少才算夠」。\textbf{手算}：要讓 loss 降到 0.1，需要 $\beta\Delta\approx2.25$（$\Delta$ 是括號裡的差）。$\beta=0.5$ 時 $\Delta\approx4.5$ 就夠；$\beta=0.15$ 時要 $\Delta\approx15$。$\beta$ 小，模型必須把機率比推得很遠才「滿意」——也就是離參考模型更遠，跟 RLHF 目標裡「$\beta$ 小＝放手」一致。（這裡的 $\beta$ 跟 AdamW 的 $\beta_1$、$\beta_2$ 無關。）
+
+\section{變體}
+\begin{itemize}
+  \item \textbf{IPO}（Azar 等, 2023）：如果偏好資料裡某一對的偏好非常確定，Bradley–Terry 會想把分數差推到無限大，DPO 因此容易過擬合（第 5 課）。IPO 把 $-\log\sigma(u)$ 換成平方 loss $(u-c)^2$，讓差距停在一個有限的目標值 $c$。
+  \item \textbf{KTO}（Ethayarajh 等, 2024）：不需要成對的資料，只要每個回答標「好」或「壞」，借用行為經濟學的展望理論（人對損失比對同額的獲利更敏感）設計 loss。資料更容易收集。
+  \item \textbf{ORPO}（Hong 等, 2024）：不需要參考模型，把 SFT 的 loss 和一個「勝算比」的偏好項合在一起（勝算 odds $=p/(1-p)$，比較 chosen 與 rejected 的勝算），一步完成。
+  \item \textbf{SimPO}（Meng 等, 2024）：也不需要參考模型，用「平均每個 token 的對數機率」當隱含獎勵（避免偏好長答案），並要求 chosen 比 rejected 至少高一個固定的差距 $\gamma$（margin）。
+\end{itemize}
+偏好資料也不一定來自人類：可以讓一個強的模型當評審（RLAIF，例如 Anthropic 的 Constitutional AI, 2022），大幅降低成本。
+
+\section{對照 MiniMind 程式碼}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 程式碼怎麼做 \\
+\midrule
+偏好資料 $(x,y_w,y_l)$ & \code{lm\_dataset.py} 138–178 & chosen 與 rejected 兩段完整對話 \\
+只在回答上算（mask） & \code{lm\_dataset.py} 180–196 & 跟 SFT 的 \code{generate\_labels} 同一個掃描法 \\
+錯位：位置 $t$ 預測 $t+1$ & \code{lm\_dataset.py} 164–169 & \\
+每個 token 的 $\log\pi(y_t\mid\cdot)$ & \code{train\_dpo.py} 25–31 & \code{log\_softmax} + \code{gather} \\
+加總成整個回答的 $\log\pi(y\mid x)$ & \code{train\_dpo.py} 36–37 & 乘 mask 再沿序列加總 \\
+DPO loss & \code{train\_dpo.py} 46–50 & \\
+參考模型 $\pi_{\text{ref}}$ & \code{train\_dpo.py} 72–75、179–181 & 同一份 SFT 權重，凍結 \\
+超參數 & \code{train\_dpo.py} 126–144 & $\beta=0.15$、學習率 $4\times10^{-8}$ \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{資料（\code{DPODataset}，\code{lm\_dataset.py} 第 125–196 行）}
+資料格式（README）是每行一組 chosen／rejected，各是一段完整的對話（同一個問題，不同的回答）。MiniMind 的 \code{dpo.jsonl} 抽樣自公開的 DPO-En-Zh-20k 資料集。
+\begin{itemize}
+  \item 第 142–148 行：兩段對話分別套用模板。
+  \item 第 149–151 行：跟 SFT 一樣以 80\% 機率刪掉空的思考標籤，但\textbf{兩段用同一個決定}（\code{remove\_empty\_think} 只抽一次）。如果一段刪、一段不刪，模型可能學到「有沒有空標籤」這種跟品質無關的差別。
+  \item 第 160、163 行：\code{generate\_loss\_mask}（第 180–196 行）跟第 11 課的 \code{generate\_labels} 是同一個演算法，只是輸出 1／0 的 mask，而不是 label。1 的位置就是每一段回答（含結尾的 \code{<|im\_end|>\textbackslash n}，以及沒被刪掉時的空思考標籤）。
+  \item 第 164–169 行：\code{x} 是 \code{ids[:-1]}、\code{y} 是 \code{ids[1:]}、\code{mask} 也取 \code{[1:]}（程式的 \code{x}、\code{y} 是錯位後的 token 序列，不是數學式裡的問題 $x$ 與回答 $y$）——第 4 課的錯位在這裡\textbf{明確地}做好：模型看 \code{x} 的位置 $t$，要預測 \code{y} 的位置 $t$（也就是原序列的 $t+1$）。
+\end{itemize}
+
+\subsection{從 logits 到 $\log\pi(y\mid x)$（\code{train\_dpo.py} 第 25–37 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=25]{python}
+def logits_to_log_probs(logits, labels):
+    # logits shape: (batch_size, seq_len, vocab_size)
+    # labels shape: (batch_size, seq_len)
+    # log_probs shape: (batch_size, seq_len)
+    log_probs = F.log_softmax(logits, dim=2)
+    log_probs_per_token = torch.gather(log_probs, dim=2, index=labels.unsqueeze(2)).squeeze(-1)
+    return log_probs_per_token
+\end{minted}
+\begin{itemize}
+  \item 第 29 行：每個位置對 6400 個字的對數機率。\code{log\_softmax} 就是 $\log(\mathrm{softmax})$，但一次算完，數值比較穩定。
+  \item 第 30 行：\code{gather} 從 6400 個裡挑出\textbf{實際的下一個字}（\code{labels}）那一個：結果是每個位置的 $\log\pi(y_t\mid x,y_{<t})$，形狀 \code{(B, T)}。例如第 $b$ 句的位置 5 的下一個字是 id 37，就取出 \code{log\_probs[b, 5, 37]}；每一句、每個位置各自取它自己的那個 id。
+\end{itemize}
+第 36–37 行（\code{dpo\_loss} 開頭）：乘上 mask（只留回答部分）再沿序列加總——3.1 節的 $\sum_t\log\pi_\theta(y_t\mid x,y_{<t})$。
+
+\subsection{DPO loss（第 34–50 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=39]{python}
+    # 将 chosen 和 rejected 数据分开
+    batch_size = ref_log_probs.shape[0]
+    chosen_ref_log_probs = ref_log_probs[:batch_size // 2]
+    reject_ref_log_probs = ref_log_probs[batch_size // 2:]
+    chosen_policy_log_probs = policy_log_probs[:batch_size // 2]
+    reject_policy_log_probs = policy_log_probs[batch_size // 2:]
+
+    pi_logratios = chosen_policy_log_probs - reject_policy_log_probs
+    ref_logratios = chosen_ref_log_probs - reject_ref_log_probs
+    logits = pi_logratios - ref_logratios
+    loss = -F.logsigmoid(beta * logits)
+    return loss.mean()
+\end{minted}
+\begin{itemize}
+  \item 第 41–44 行：訓練迴圈（第 63–65 行）把 chosen 和 rejected 接成一個 batch（前半 chosen、後半 rejected），一次 forward 算完；這裡再切回兩半。
+  \item 第 46–48 行：程式的分組方式跟公式不同，但結果相同（第 48 行的變數名 \code{logits} 其實是「對數機率比的差」，不是第 4 課的 logits）。公式是 $(\log\pi_w-\log\pi_{\text{ref},w})-(\log\pi_l-\log\pi_{\text{ref},l})$；程式算的是 $(\log\pi_w-\log\pi_l)-(\log\pi_{\text{ref},w}-\log\pi_{\text{ref},l})$——同樣四項、同樣的正負號，只是重新排列。
+  \item 第 49 行：$-\log\sigma(\beta\cdot\text{差})$。用 \code{F.logsigmoid} 而不是先 sigmoid 再取 log，數值比較穩定。
+  \item 第 50 行：對 batch 裡的每一對取平均。
+\end{itemize}
+
+\subsection{參考模型與訓練迴圈（第 63–83、176–187 行）}
+\begin{itemize}
+  \item 第 176、179 行：\code{model}（$\pi_\theta$）和 \code{ref\_model}（$\pi_{\text{ref}}$）都從 \code{full\_sft} 載入同一份權重；dropout 預設為 0，訓練模式和評估模式的輸出完全一樣，所以 3.2 節的「起始 loss $=\ln2$」。第 180–181 行凍結參考模型。
+  \item 第 72–75 行：參考模型在 \code{no\_grad} 下 forward——它只提供基準，不學習。
+  \item 第 77–81 行：策略模型 forward，算 DPO loss。第 82 行加上 MoE 的輔助 loss（第 9 課；非 MoE 時是 0）。之後就是熟悉的累積、裁剪、更新（第 10 課）。
+\end{itemize}
+
+\subsection{超參數（第 126–144 行）}
+$\beta=0.15$（第 144 行）；學習率 $4\times10^{-8}$（第 128 行，說明寫「建議不超過 $5\times10^{-8}$，避免遺忘」），比 SFT 還小幾百倍——3.3 節的警告：DPO 只看差距，太大的學習率很容易把語言能力一起推壞；batch 4（4 對，接起來一次 forward 8 條序列）、1 個 epoch、長度 1024；從 \code{full\_sft} 開始。
+
+\section{實作}
+\code{lab.ipynb} 共 5 題：
+\begin{enumerate}
+  \item Bradley–Terry：從分數算偏好機率（2.1 節）。
+  \item 手寫 \code{logits\_to\_log\_probs} 與 DPO loss，跟 MiniMind 比對（第 3 節、5.2–5.3 節）。
+  \item 驗證起始 loss $=\ln2$（3.2 節）。
+  \item 檢查 \code{DPODataset} 的錯位與 mask（5.1 節）。
+  \item 迷你 DPO：觀察隱含獎勵差與生成結果如何變化（3.3 節）。
+\end{enumerate}
+
+\section{習題}
+\begin{enumerate}
+  \item 用 Bradley–Terry 算：$r_w=0.5$、$r_l=1.5$ 時，人選 $y_w$ 的機率是多少？這代表什麼？
+  \item 在第 1 步推導裡，如果 $\beta\to0$，最佳策略 $\pi^*$ 會變成什麼？$\beta\to\infty$ 呢？
+  \item 為什麼 $Z(x)$ 算不出來，卻不影響 DPO？
+  \item 手算：$\beta=0.1$，chosen 的對數機率比 $+1$、rejected 的 $+0.5$，DPO loss 是多少？
+  \item 如果 chosen 和 rejected 的對數機率都下降了，DPO loss 有可能變小嗎？舉一組數字。
+  \item 為什麼計算 $\log\pi(y\mid x)$ 時是加總每個 token 的對數機率，而不是平均？加總對長的回答有什麼影響？（提示：比較 SimPO 的做法。）
+  \item 參考模型為什麼要凍結？如果參考模型也跟著更新，會發生什麼事？
+  \item 比較 RLHF（獎勵模型 + PPO）與 DPO 各需要幾個模型同時放在記憶體裡。
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Rafailov et al., \emph{Direct Preference Optimization: Your Language Model is Secretly a Reward Model}, 2023.
+  \item Christiano et al., \emph{Deep Reinforcement Learning from Human Preferences}, 2017；Stiennon et al., \emph{Learning to Summarize from Human Feedback}, 2020.
+  \item Ouyang et al., \emph{Training Language Models to Follow Instructions with Human Feedback}（InstructGPT）, 2022.
+  \item Bradley \& Terry, \emph{Rank Analysis of Incomplete Block Designs}, 1952.
+  \item Azar et al., \emph{A General Theoretical Paradigm to Understand Learning from Human Preferences}（IPO）, 2023；Ethayarajh et al., \emph{KTO}, 2024；Hong et al., \emph{ORPO}, 2024；Meng et al., \emph{SimPO}, 2024.
+  \item Bai et al., \emph{Constitutional AI: Harmlessness from AI Feedback}, 2022.
+\end{itemize}
+
+\end{document}

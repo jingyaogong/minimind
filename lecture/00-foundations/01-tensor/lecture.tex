@@ -1,0 +1,437 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+
+\begin{document}
+\makelecturetitle{1}{Tensor 張量}{學會 LLM 唯一的資料型態}{3–4 小時}
+
+\begin{goals}
+  \item 說得出 tensor 的三個屬性：\textbf{shape、dtype、device}，並對應到 RTL 裡的陣列宣告
+  \item 會建立、索引、切片 tensor，分得清「逐元素運算」和「矩陣乘法」，並理解內積的幾何意義，以及矩陣乘法就是一大堆內積
+  \item 會用 \code{view}、\code{transpose}、\code{reshape} 改變形狀，知道它們差在哪
+  \item 看到 \code{(B, T, C)} 這個形狀就知道每一維代表什麼
+  \item 能逐字讀懂 MiniMind 的 \code{RMSNorm}（\code{model/model\_minimind.py} 第 50–60 行）
+\end{goals}
+
+\textbf{搭配教材}：PyTorch 官方 60 分鐘入門的 \emph{Tensors} 一節\\
+\small\url{https://docs.pytorch.org/tutorials/beginner/blitz/tensor_tutorial.html}\normalsize\\
+建議順序：先讀這份講義 → 跑官方教程 → 做本課的 \code{lab.ipynb}。
+
+\section{為什麼第一課是 tensor？}
+
+一個 LLM 從外面看是「會講話的程式」，打開來看，其實只有兩樣東西：
+\begin{enumerate}
+  \item \textbf{一大堆數字}（參數）——全部都存成 tensor；
+  \item \textbf{一串對 tensor 做的數學運算}（forward）——輸入是 tensor，輸出也是 tensor。
+\end{enumerate}
+
+用 MiniMind 實際算給你看。預設設定下（\code{hidden\_size=768}、8 層），模型總共有 \textbf{63.9M 個參數}，主要住在下面這些 tensor 裡（只列第 0 層，其他 7 層形狀完全相同；另外省略了 \code{q\_norm}、\code{k\_norm}、\code{post\_attention\_layernorm} 等幾個小的 norm 權重）：
+
+\begin{center}\small
+\begin{tabular}{lll}
+\toprule
+參數名稱 & shape & 是什麼（之後會學到） \\
+\midrule
+\code{model.embed\_tokens.weight} & \code{(6400, 768)} & 詞表：6400 個 token，各一個 768 維向量 \\
+\code{model.layers.0.self\_attn.q\_proj.weight} & \code{(768, 768)} & Attention 的 Query 投影 \\
+\code{model.layers.0.self\_attn.k\_proj.weight} & \code{(384, 768)} & Attention 的 Key 投影 \\
+\code{model.layers.0.self\_attn.v\_proj.weight} & \code{(384, 768)} & Attention 的 Value 投影 \\
+\code{model.layers.0.self\_attn.o\_proj.weight} & \code{(768, 768)} & Attention 的輸出投影 \\
+\code{model.layers.0.input\_layernorm.weight} & \code{(768,)} & RMSNorm 的縮放係數 \\
+\code{model.layers.0.mlp.gate\_proj.weight} & \code{(2432, 768)} & 前饋網路（FFN） \\
+\code{model.layers.0.mlp.up\_proj.weight} & \code{(2432, 768)} & 前饋網路 \\
+\code{model.layers.0.mlp.down\_proj.weight} & \code{(768, 2432)} & 前饋網路 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+現在你不用懂每一行是什麼。重點只有一個：\textbf{整個模型就是這張表裡的 tensor，加上把它們串起來的運算}。讀 MiniMind 原始碼時，你大部分的時間都在做同一件事——追某個 tensor 的 shape 怎麼變。所以第一課就是把 tensor 練到不用想。
+
+\section{Tensor 是什麼}
+
+Tensor 就是\textbf{多維陣列}。維度數叫 \code{ndim}（有些書叫「階」或 order；跟線性代數裡矩陣的「秩」無關）：
+
+\begin{center}
+\begin{tikzpicture}[x=0.55cm,y=0.55cm,font=\small\sffamily]
+  % scalar
+  \draw[fill=accent!20] (0,0) rectangle (1,1); \node at (0.5,-0.8) {0 維：純量}; \node at (0.5,-1.5) {\code{shape=()}};
+  % vector
+  \foreach \i in {0,...,3} \draw[fill=accent!20] (3+\i,0) rectangle (4+\i,1);
+  \node at (5,-0.8) {1 維：向量}; \node at (5,-1.5) {\code{(4,)}};
+  % matrix
+  \foreach \i in {0,...,3} \foreach \j in {0,...,2} \draw[fill=accent!20] (9+\i,\j-1) rectangle (10+\i,\j);
+  \node at (11,-1.8) {2 維：矩陣}; \node at (11,-2.5) {\code{(3, 4)}};
+  % 3d
+  \foreach \k in {2,1,0} {
+    \foreach \i in {0,...,3} \foreach \j in {0,...,2}
+      \draw[fill=accent!\the\numexpr 15+\k*12\relax] (16+\i+\k*0.6,\j-1+\k*0.6) rectangle (17+\i+\k*0.6,\j+\k*0.6);
+  }
+  \node at (18.5,-1.8) {3 維}; \node at (18.5,-2.5) {\code{(3, 3, 4)}};
+\end{tikzpicture}
+\end{center}
+
+每一個 tensor 都有三個你必須隨時知道的屬性：
+
+\begin{center}
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+屬性 & 例子 & 意義 \\
+\midrule
+\code{shape} & \code{torch.Size([2, 10, 768])} & 每一維有多長 \\
+\code{dtype} & \code{torch.float32}、\code{torch.bfloat16}、\code{torch.long} & 每個元素用什麼格式存 \\
+\code{device} & \code{cpu}、\code{cuda:0} & 資料放在 CPU 記憶體還是 GPU 顯存 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{icbox}[tensor 就是帶型別的多維 reg 陣列]
+你在 Verilog 裡寫過：
+\begin{minted}{verilog}
+reg [15:0] mem [0:2][0:3];   // 3x4 個元素，每個 16 bit
+\end{minted}
+對應到 PyTorch：
+\begin{itemize}
+  \item \code{[0:2][0:3]} 的陣列維度 $\rightarrow$ \code{shape=(3, 4)}
+  \item \code{[15:0]} 的位元寬 $\rightarrow$ \code{dtype}。\code{float32} 是 32 bit 浮點；\code{bfloat16} 是 16 bit 浮點（1 sign + 8 exponent + 7 mantissa，指數範圍跟 float32 一樣大，只犧牲精度）；\code{long} 是 64 bit 整數。
+  \item 放在哪顆 SRAM $\rightarrow$ \code{device}。不同 device 的 tensor 不能直接運算（0 維的 CPU 純量 tensor 例外），就像不同 clock domain 的訊號不能直接接——要先搬（\code{.to(device)}）。
+\end{itemize}
+最大的差別：tensor 的運算是\textbf{一整塊一起做}的。你不寫 for 迴圈去加 3×4 個元素，而是寫 \code{a + b}，讓 GPU 上千個核心平行算——就像你寫硬體時想的是整條 datapath，而不是一個一個 bit。
+\end{icbox}
+
+\begin{mmbox}[dtype 實際出現的地方]
+\begin{itemize}
+  \item \code{dataset/lm\_dataset.py} 第 55 行：token 編號存成 \code{dtype=torch.long}——它們是「第幾個字」的索引，必須是整數。
+  \item \code{trainer/train\_pretrain.py} 第 83 行：在 GPU 上訓練時，預設用 \code{bfloat16} 做\textbf{混合精度}：參數本身仍存成 float32，但大部分運算改用 bfloat16 進行，算得更快、中間結果也更省記憶體（第 116 行；在 CPU 上則不啟用）。
+  \item 同檔第 66 行：存檔時 \code{v.half()} 把權重轉成 16 bit 浮點，檔案小一半。
+\end{itemize}
+\end{mmbox}
+
+\section{建立 tensor}
+
+\begin{minted}{python}
+import torch
+
+a = torch.tensor([1.0, 2.0, 3.0])   # 從 Python list 建立，shape (3,)
+b = torch.zeros(2, 3)               # 全 0，shape (2, 3)
+c = torch.ones(2, 3)                # 全 1
+d = torch.randn(2, 3)               # 標準常態分布亂數（平均 0、標準差 1）
+e = torch.arange(6)                 # tensor([0, 1, 2, 3, 4, 5])
+f = torch.full((2, 2), float("-inf"))  # 全部填同一個值
+g = torch.zeros_like(d)             # 跟 d 一樣 shape/dtype/device 的全 0
+
+print(d.shape, d.dtype, d.device)   # torch.Size([2, 3]) torch.float32 cpu
+\end{minted}
+
+為什麼這幾個函式值得記？因為 MiniMind 就用了它們：\code{torch.ones(dim)} 當 RMSNorm 權重的初始值（第 54 行）；\code{torch.full(..., float("-inf"))} 做因果遮罩（第 129 行，第 5 課會講）；\code{torch.zeros\_like} 在 MoE（第 9 課的進階結構）裡當累加器（第 167 行）；\code{torch.arange} 產生位置編號（第 74 行）。參數的初始值也來自常態分布亂數（MiniMind 用標準差 0.02 的常態分布，norm 的權重則初始化為全 1）——訓練前的模型就是一堆亂數。
+
+\section{逐元素運算、矩陣乘法、廣播}
+
+這是新手最常搞混的地方，務必分清楚。
+
+\subsection{逐元素（element-wise）}
+\code{+ - * /}、\code{torch.exp}、\code{x.pow(2)} 等，都是\textbf{對應位置各算各的}，兩邊 shape 必須相同（或能廣播，見下）：
+\begin{minted}{python}
+x = torch.tensor([[1., 2.], [3., 4.]])
+y = torch.tensor([[10., 20.], [30., 40.]])
+x * y        # tensor([[ 10.,  40.], [ 90., 160.]])   ← 1*10, 2*20, ...
+\end{minted}
+
+\subsection{向量與內積}
+兩個一樣長的向量，對應位置相乘再全部加起來，叫\textbf{內積}（dot product）：
+\[
+a\cdot b=\sum_ia_ib_i,\qquad (1,2,3)\cdot(4,5,6)=4+10+18=32
+\]
+內積有一個幾何意義（線性代數）：$a\cdot b=|a|\,|b|\cos\theta$，$\theta$ 是兩個向量的夾角、$|a|=\sqrt{a\cdot a}$ 是長度。所以：
+\begin{itemize}
+  \item 方向相同（$\theta=0$）：內積最大，$=|a||b|$。例：$(1,1)\cdot(2,2)=4$，而 $|a||b|=\sqrt2\cdot\sqrt8=4$。
+  \item 垂直（$\theta=90^\circ$）：內積是 0。例：$(1,0)\cdot(0,1)=0$。
+  \item 方向相反：內積是負的。
+\end{itemize}
+在長度差不多時，內積可以當作「兩個向量有多像」的分數（只比方向的話要除以長度，叫餘弦相似度，第 4 課）。第 5 課的 attention 就是用它來判斷「哪個字跟哪個字相關」。
+
+\subsection{矩陣乘法 = 一大堆內積}
+$C=AB$ 的第 $i$ 列第 $j$ 欄，就是 $A$ 的第 $i$ 列和 $B$ 的第 $j$ 欄的內積：
+\[
+\begin{pmatrix}1&2\\3&4\end{pmatrix}\begin{pmatrix}5&6\\7&8\end{pmatrix}=\begin{pmatrix}1\cdot5+2\cdot7&1\cdot6+2\cdot8\\3\cdot5+4\cdot7&3\cdot6+4\cdot8\end{pmatrix}=\begin{pmatrix}19&22\\43&50\end{pmatrix}
+\]
+另一個常用的看法：如果 $x$ 是一個列向量、$W$ 是矩陣，$xW$ 的每一個輸出，都是 $x$ 的各個分量依某一欄的權重加總——「輸出 = 輸入的加權和」。神經網路的線性層就是這件事（第 3 課）。
+
+\subsection{矩陣乘法 \code{@}}
+\code{A @ B} 是線性代數的矩陣乘法。規則只有一條：\textbf{A 的最後一維 = B 的倒數第二維}，那一維會「被吃掉」：
+\[
+\underbrace{(m,\ \boxed{k})}_{A}\ @\ \underbrace{(\boxed{k},\ n)}_{B}\ \longrightarrow\ (m,\ n)
+\]
+\begin{minted}{python}
+A = torch.randn(4, 768)
+W = torch.randn(768, 384)
+(A @ W).shape    # torch.Size([4, 384])
+\end{minted}
+
+如果 A 有更多維，\textbf{前面的維度全部當成「批次」照抄}，只有最後兩維做矩陣乘法：
+\[
+(2,\ 10,\ \boxed{768})\ @\ (\boxed{768},\ 384) \longrightarrow (2,\ 10,\ 384)
+\]
+意思是：2 句話 × 10 個 token，每個 token 的 768 維向量都各自乘上同一個 $W$。這正是神經網路「線性層」在做的事。矩陣乘法佔了 LLM 絕大部分的運算量。
+
+\begin{icbox}[矩陣乘法 = MAC 陣列]
+$(m,k)\,@\,(k,n)$ 需要 $m\cdot n\cdot k$ 次乘加（MAC）。GPU 的 Tensor Core、Google TPU 的 systolic array，本質上就是專門做這件事的巨大 MAC 陣列。你在 IC 設計課學到的「資料重用、減少記憶體存取」，正是這類加速器的核心設計問題。
+\end{icbox}
+
+\subsection{廣播（broadcasting）}
+兩個 shape 不同的 tensor 做逐元素運算時，PyTorch 會試著把較小的那個「虛擬地複製」到一樣大。規則：\textbf{從最後一維往前對齊，每一維要嘛相等、要嘛其中一個是 1（或不存在）}。
+
+\begin{minted}{python}
+x = torch.randn(2, 10, 768)   # 一批 hidden states
+w = torch.ones(768)           # RMSNorm 的權重
+(w * x).shape                 # (2, 10, 768)：w 被套用到每一句、每一個 token
+
+s = torch.randn(2, 10, 1)     # 每個 token 一個純量
+(x * s).shape                 # (2, 10, 768)：同一個純量乘遍該 token 的 768 維
+\end{minted}
+
+\begin{center}
+\begin{tabular}{rccc}
+ & 維度 0 & 維度 1 & 維度 2 \\
+\code{x} & 2 & 10 & 768 \\
+\code{w} & （不存在→1） & （不存在→1） & 768 \\
+\code{s} & 2 & 10 & 1 \\
+\midrule
+結果 & 2 & 10 & 768 \\
+\end{tabular}
+\end{center}
+
+\section{沿著某一維做統計：\code{dim} 與 \code{keepdim}}
+
+\code{sum}、\code{mean}、\code{max} 這類\textbf{歸約}（reduction）函式要告訴它「沿著哪一維做」，那一維會被壓掉：
+
+\begin{minted}{python}
+x = torch.randn(2, 10, 768)
+x.mean(dim=-1).shape                 # (2, 10)       ← 768 那一維被平均掉
+x.mean(dim=-1, keepdim=True).shape   # (2, 10, 1)    ← 保留成長度 1
+\end{minted}
+
+\code{softmax} 也需要指定 \code{dim}，但它\textbf{不會}壓掉那一維：它是沿著那一維把數值轉成總和為 1 的機率，輸出 shape 跟輸入相同（第 4 課）。
+
+\code{dim=-1} 是「最後一維」，\code{-2} 是倒數第二維，依此類推。LLM 的程式碼大量用負數索引，因為不管前面有幾維批次，「最後一維是特徵」永遠成立。
+
+\code{keepdim=True} 為什麼重要？因為壓完之後通常還要拿結果去跟原本的 \code{x} 運算。\code{(2,10,1)} 可以跟 \code{(2,10,768)} 廣播；\code{(2,10)} 不行（從最後一維對齊時，10 對上 768，對不起來）。
+
+\section{改變形狀：\code{view}、\code{reshape}、\code{transpose}}
+
+\subsection{\code{view}：同一塊記憶體，換個看法}
+Tensor 在記憶體裡其實是\textbf{一條連續的一維陣列}，shape 只是「怎麼解讀這條陣列」。\code{view} 不搬資料，只換解讀方式，所以元素總數必須不變：
+
+\begin{minted}{python}
+t = torch.arange(12)         # [0, 1, ..., 11]
+t.view(3, 4)                 # 3 列，每列 4 個
+t.view(2, 6)
+t.view(2, -1)                # -1 = 「你幫我算」，這裡會算出 6
+\end{minted}
+
+\begin{icbox}[view = 換一種位址解碼]
+同一顆 12-word 的 SRAM，你可以把位址解成 (row, col) = (3, 4) 或 (2, 6)。資料一個 bit 都沒動，變的只是 address decoder。\code{view} 就是這件事，所以它幾乎零成本。
+\end{icbox}
+
+
+\subsection{\code{transpose}：交換兩個維度}
+\begin{minted}{python}
+x = torch.randn(2, 10, 8, 96)
+x.transpose(1, 2).shape      # (2, 8, 10, 96)：第 1 維和第 2 維互換
+\end{minted}
+\code{transpose} 也不搬資料，而是改變「走一步要跳幾格」（stride）。
+
+\textbf{stride：走一步要跳幾格。}\code{t.view(3, 4)} 的 stride 是 \code{(4, 1)}：第 $i$ 列第 $j$ 欄的元素在一維陣列的第 $4i+j$ 格。例如 \code{t.view(3,4)[1, 2]} 在第 $4\times1+2=6$ 格，值就是 6。\code{t.view(3,4).transpose(0,1)} 的 shape 是 \code{(4,3)}，它不搬資料，只把 stride 對調成 \code{(1, 4)}：現在第 $i$ 列第 $j$ 欄在第 $i+4j$ 格，「一列一列讀」的時候不再是連續的位址——這就是下面說的「不連續」。（可以用 \code{t.stride()} 查看。）
+代價是：轉完之後記憶體\textbf{通常不再連續}，這時候往往不能直接 \code{view}，要用 \code{reshape}（必要時它會自動複製一份連續的），或先 \code{.contiguous()} 再 \code{view}。
+
+\begin{warnbox}[view 報錯怎麼辦]
+看到 \code{RuntimeError: view size is not compatible with input tensor's size and stride} 時，通常是前面做過 \code{transpose}/\code{permute}（一次換多個維度）、只取部分欄的切片（如 \code{x[:, :3]}）或 \code{expand}（廣播式的虛擬複製），導致記憶體不連續。（不連續不一定會報錯，要看 stride 能不能合併；但看到這個錯誤時，原因幾乎都在這裡。）把 \code{view} 換成 \code{reshape}，或在前面加 \code{.contiguous()}。
+\end{warnbox}
+
+\begin{mmbox}[Attention 裡的 shape 體操（第 112–132 行，簡化）]
+這是第 2 章的重點，現在先看懂 shape 就好。（K、V 其實只有 4 個頭，第 8 課的 GQA；這裡只看 Q。）設 \code{bsz=2, seq\_len=10, hidden=768}，8 個頭，每頭 \code{head\_dim=96}（$8\times 96=768$）：
+\begin{minted}{python}
+bsz, seq_len, _ = x.shape                               # 112: x 是 (2, 10, 768)
+xq = self.q_proj(x)                                      # 113（簡化）: (2, 10, 768)
+xq = xq.view(bsz, seq_len, self.n_local_heads, self.head_dim)  # 114: (2, 10, 8, 96)
+xq = xq.transpose(1, 2)                                  # 124: (2, 8, 10, 96)
+# ... 每個頭各自算 attention，得到 output: (2, 8, 10, 96)
+output = output.transpose(1, 2).reshape(bsz, seq_len, -1)  # 132: (2, 10, 768)
+\end{minted}
+注意第 132 行：\code{transpose} 之後接的是 \code{reshape} 而不是 \code{view}——正是上面警告框講的原因。
+\end{mmbox}
+
+\section{索引與切片}
+
+跟 Python list / NumPy 一樣，每一維用逗號分開：
+
+\begin{minted}{python}
+x = torch.randn(2, 10, 6400)   # 2 句話、10 個位置、每個位置對 6400 個字的分數
+x[0]            # 第 0 句：(10, 6400)
+x[:, -1]        # 每句話的「最後一個位置」：(2, 6400)。這種「每個字一個分數」叫 logits（第 4 課）
+x[:, -1, :]     # 同上，寫完整一點
+x[..., :-1, :]  # 每句話去掉最後一個位置：(2, 9, 6400)。... 代表「前面所有維度」
+\end{minted}
+
+\textbf{布林遮罩}：用一個同 shape 的 True/False tensor 選出元素，常用來「把某些位置改成特定值」：
+
+\begin{minted}{python}
+ids = torch.tensor([1, 523, 87, 2, 0, 0])   # 0 是 padding
+labels = ids.clone()
+labels[ids == 0] = -100                      # 把 padding 位置標成 -100
+# labels: tensor([   1,  523,   87,    2, -100, -100])
+\end{minted}
+
+\begin{mmbox}[這三行你很快就會再見到]
+\begin{itemize}
+  \item \code{model\_minimind.py} 第 273 行，生成文字時取最後一個位置的分數：\code{outputs.logits[:, -1]}
+  \item 第 256 行，計算 loss 時把預測和答案錯開一格：\code{logits[..., :-1, :]} 與 \code{labels[..., 1:]}
+  \item \code{lm\_dataset.py} 第 57 行，正是上面的 padding 遮罩：\code{labels[input\_ids == self.tokenizer.pad\_token\_id] = -100}
+\end{itemize}
+第 4 課會解釋「為什麼要錯開一格」和「為什麼是 -100」。
+\end{mmbox}
+
+\section{LLM 的標準形狀：\code{(B, T, C)}}
+
+讀 LLM 程式碼時，九成的 tensor 都長這樣：
+
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily]
+  \foreach \k in {3,2,1,0} {
+    \draw[fill=accent!\the\numexpr 12+\k*10\relax] (\k*0.35,\k*0.35) rectangle ++(6,1.6);
+  }
+  \draw[decorate,decoration={brace,amplitude=5pt,mirror}] (0,-0.1) -- (6,-0.1) node[midway,below=6pt] {C：每個 token 的特徵維度（\code{hidden\_size}=768）};
+  \draw[decorate,decoration={brace,amplitude=5pt}] (-0.1,0) -- (-0.1,1.6) node[midway,left=6pt,align=right] {T：序列長度\\（幾個 token）};
+  \draw[decorate,decoration={brace,amplitude=5pt,mirror}] (6.15,0.05) -- (7.2,1.1) node[midway,right=8pt,align=left] {B：batch\\（一次幾句話）};
+\end{tikzpicture}
+\end{center}
+
+\begin{center}
+\begin{tabular}{clll}
+\toprule
+符號 & 意義 & MiniMind 的值 & 出處 \\
+\midrule
+B & batch size & 32 & \code{train\_pretrain.py} 第 79 行 \\
+T & 序列長度 & 最長 340 & 同檔第 91 行 \code{max\_seq\_len} \\
+C & hidden size & 768 & \code{model\_minimind.py} 第 12 行 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+你可以把一個 \code{(B, T, C)} tensor 想成：\textbf{B 句話，每句 T 個 token，每個 token 用 C 個數字描述}。模型裡大部分的層都是「輸入 \code{(B,T,C)}，輸出還是 \code{(B,T,C)}」，只有最前面（token 編號 \code{(B,T)} $\rightarrow$ 向量 \code{(B,T,C)}）和最後面（向量 $\rightarrow$ 6400 個字的分數 \code{(B,T,6400)}）會改變形狀。
+
+\section{GPU}
+\begin{histbox}[為什麼深度學習離不開 GPU]
+GPU 原本是為了畫 3D 遊戲畫面而設計的：同時對幾百萬個像素做同樣的運算。2007 年 NVIDIA 推出 CUDA，讓一般程式也能使用這些平行運算單元。2012 年 Krizhevsky、Sutskever、Hinton 用兩張 GTX 580 遊戲顯示卡訓練出 AlexNet，在 ImageNet 影像辨識比賽上大幅領先，深度學習從此爆發。原因很單純：神經網路的運算絕大部分是矩陣乘法，而矩陣乘法正是「同時做大量互不相干的乘加」——GPU 最擅長的事。
+\end{histbox}
+
+
+\begin{minted}{python}
+device = "cuda" if torch.cuda.is_available() else "cpu"
+x = torch.randn(1000, 1000, device=device)   # 直接在 GPU 上建立
+y = torch.randn(1000, 1000).to(device)        # 建在 CPU 再搬過去
+z = x @ y                                      # 兩個都在 GPU 上才能算
+\end{minted}
+MiniMind 訓練迴圈每一步的第一件事就是搬資料：
+\begin{minted}{python}
+input_ids = input_ids.to(args.device)   # train_pretrain.py 第 27 行
+\end{minted}
+模型本身在一開始就整個搬上 GPU。
+
+\section{綜合實戰：逐字讀懂 RMSNorm}
+
+現在你已經有能力讀懂 MiniMind 的第一個真正的元件了。\code{model/model\_minimind.py} 第 50–60 行：
+
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=50]{python}
+class RMSNorm(torch.nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def norm(self, x):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+
+    def forward(self, x):
+        return (self.weight * self.norm(x.float())).type_as(x)
+\end{minted}
+
+\code{class}、\code{nn.Parameter} 是第 3 課的內容，先跳過。看第 57 行，假設 \code{x} 是 \code{(2, 10, 768)}：
+
+\begin{center}
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+運算 & 結果 shape & 意義 \\
+\midrule
+\code{x.pow(2)} & \code{(2,10,768)} & 逐元素平方 \\
+\code{.mean(-1, keepdim=True)} & \code{(2,10,1)} & 每個 token 的 768 個平方取平均 \\
+\code{+ self.eps} & \code{(2,10,1)} & 加一個很小的數，避免下一步除以 0。類別預設是 $10^{-5}$，但 MiniMind 建立時傳入設定檔的 $10^{-6}$（第 28 行） \\
+\code{torch.rsqrt(...)} & \code{(2,10,1)} & 開根號再取倒數：$1/\sqrt{\cdot}$ \\
+\code{x * ...} & \code{(2,10,768)} & 廣播：每個 token 的 768 維都乘上它自己那個純量 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+寫成數學式，對每個 token 的向量 $x\in\mathbb{R}^{768}$：
+\[
+\mathrm{RMSNorm}(x) = w \odot \frac{x}{\sqrt{\frac{1}{768}\sum_{i} x_i^2 + \epsilon}}
+\]
+分母就是 $x$ 的均方根（Root Mean Square）。效果是：\textbf{不管進來的向量多大多小，出去的時候「平均大小」都被拉回 1 左右}，再由可學習的權重 $w$（第 60 行，\code{(768,)} 廣播到每個 token）決定每一維要放大多少。
+
+\begin{icbox}[RMSNorm ≈ AGC（自動增益控制）]
+類比類比電路的 AGC：量測訊號的 RMS 振幅，再用它把增益調回固定準位，讓下一級不會飽和也不會太小。深度網路疊了很多層，數值很容易一路放大或縮小到爆掉或消失，每一層前面放一個 RMSNorm，就是在每一級前面放一個 AGC。
+\end{icbox}
+
+第 60 行還有兩個小細節：\code{x.float()} 先轉成 float32 再算（\code{bfloat16} 精度不夠，平方再平均容易失真），算完 \code{.type\_as(x)} 再轉回原本的 dtype。這就是 dtype 實際影響程式碼的例子。
+
+\section{小結}
+
+\begin{itemize}
+  \item Tensor = 多維陣列，三屬性：\code{shape}、\code{dtype}、\code{device}。
+  \item \code{*} 是逐元素；\code{@} 是矩陣乘法，吃掉 A 的最後一維和 B 的倒數第二維，前面的維度當批次。
+  \item 廣播從最後一維對齊，每維相等或其一為 1。
+  \item \code{mean(dim=-1, keepdim=True)} 是「對每個 token 做統計」的標準寫法。
+  \item \code{view} 換解讀方式、\code{transpose} 換維度順序；\code{transpose} 後要 \code{view} 請改用 \code{reshape}。
+  \item LLM 的標準形狀是 \code{(B, T, C)}。
+\end{itemize}
+
+\begin{trybox}[接下來]
+打開 \code{lab.ipynb}（Colab：檔案 → 上傳筆記本），共 8 題，最後一題是從零手寫 RMSNorm，並跟 MiniMind 的版本比對結果。做完再看 \code{solution.ipynb} 對答案。
+\end{trybox}
+
+
+\section{對照 MiniMind 程式碼}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 出現在哪裡 \\
+\midrule
+\code{torch.ones}：參數初始值 & \code{model\_minimind.py} 54 & RMSNorm 的權重 \\
+逐元素運算、\code{mean(-1, keepdim=True)}、廣播 & 57、60 & RMSNorm \\
+dtype 轉換 \code{.float()}、\code{.type\_as} & 60 & RMSNorm \\
+\code{view}、\code{transpose}、\code{reshape} & 114–116、124、132 & attention 的多頭拆分與合併 \\
+矩陣乘法 \code{@} & 128、131 & attention 的分數與加權（手寫版；訓練時預設走第 126 行的內建函式，第 8 課） \\
+\code{torch.full(-inf)} & 129 & 因果遮罩 \\
+索引 \code{[:, -1]}、\code{[..., :-1, :]} & 273、256 & 生成、計算 loss \\
+布林遮罩 & \code{lm\_dataset.py} 57 & padding 標成 $-100$ \\
+\code{.to(device)} & \code{train\_pretrain.py} 27 & 把資料搬上 GPU \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{習題}
+\begin{enumerate}
+  \item 手算 $(2,-1,3)\cdot(1,4,0)$。這兩個向量的夾角大於還是小於 $90^\circ$？
+  \item \code{(2, 10, 768) @ (768, 6400)} 的結果是什麼 shape？需要做幾次乘加？
+  \item \code{(2, 10, 1)} 能不能跟 \code{(10, 768)} 廣播？結果是什麼 shape？
+  \item \code{t = torch.arange(24).view(2, 3, 4)}，\code{t[1, 2, 3]} 在一維陣列的第幾格？值是多少？
+  \item 為什麼 RMSNorm 要用 \code{keepdim=True}？如果拿掉會發生什麼事？
+  \item 一個 \code{(32, 340, 768)} 的 float32 tensor 佔多少記憶體？換成 bfloat16 呢？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item PyTorch 官方教學 \emph{Tensors}（\url{https://docs.pytorch.org/tutorials/beginner/blitz/tensor_tutorial.html}）。
+  \item 3Blue1Brown，〈線性代數的本質〉影片系列：向量、矩陣乘法、內積的幾何直覺。
+  \item Krizhevsky, Sutskever, Hinton, \emph{ImageNet Classification with Deep Convolutional Neural Networks}（AlexNet）, 2012.
+\end{itemize}
+
+\end{document}

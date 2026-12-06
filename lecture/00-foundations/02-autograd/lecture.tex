@@ -1,0 +1,326 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+
+\begin{document}
+\makelecturetitle{2}{自動微分與梯度下降}{搞懂「模型怎麼學會東西」}{3–4 小時}
+
+\begin{goals}
+  \item 用一句話說清楚「訓練」在做什麼：調參數讓 loss 變小
+  \item 知道梯度是什麼、為什麼往梯度的反方向走 loss 會下降
+  \item 理解反向傳播為什麼能「一次算完六千萬個參數的梯度」
+  \item 會用 \code{requires\_grad}、\code{backward()}、\code{.grad}，並避開「梯度累加」和「忘記 no\_grad」兩個陷阱
+  \item 看得懂 MiniMind 訓練迴圈裡的 \code{zero\_grad}、梯度累積、梯度裁剪、學習率排程
+\end{goals}
+
+\textbf{搭配教材}：PyTorch 官方 60 分鐘入門的 \emph{A Gentle Introduction to torch.autograd}\\
+\small\url{https://docs.pytorch.org/tutorials/beginner/blitz/autograd_tutorial.html}\normalsize\\
+另外強烈推薦 3Blue1Brown〈神經網路〉系列的第 2–4 集（梯度下降、反向傳播）。
+
+\section{「學習」到底是什麼}
+
+先忘掉「人工智慧」這個詞。在程式裡，「模型學習」只是下面這件很樸素的事：
+
+\begin{enumerate}
+  \item 有一個\textbf{帶參數的函式} $f_\theta(x)$。$\theta$ 是一堆可調的數字（MiniMind 有 6390 萬個）。
+  \item 有一個 \textbf{loss 函式} $L$：把模型的輸出跟正確答案比，算出一個「錯多少」的純量。越小越好。
+  \item 反覆\textbf{微調 $\theta$，讓 $L$ 變小}。
+\end{enumerate}
+
+就這樣。第 3 步要怎麼調，就是這一課的全部內容。
+
+舉最簡單的例子：給你一堆點 $(x_i, y_i)$，要找一條直線 $y=wx+b$ 最貼近它們。參數是 $\theta=(w,b)$，loss 用均方誤差：
+\[
+L(w,b) = \frac{1}{N}\sum_{i=1}^{N}\big(\underbrace{wx_i+b}_{\text{預測}}-\underbrace{y_i}_{\text{答案}}\big)^2
+\]
+MiniMind 做的事在結構上完全一樣，只是函式換成 Transformer、參數多了三千萬倍、loss 換成「預測下一個字錯多少」。
+
+\begin{mmbox}[訓練前的 MiniMind 有多爛？]
+用隨機參數建一個 MiniMind，丟一段文字進去算 loss，大約是 \textbf{8.9}。這個數字不是巧合：MiniMind 的詞表有 6400 個字，完全瞎猜時，loss 的理論值是 $\ln 6400 \approx 8.76$（第 4 課會推導；隨機模型對各字的分數不完全相等，所以實測略高一點）。訓練的目標，就是把這個數字一路壓下去。MiniMind README 裡的 pretrain loss 曲線（\code{images/pretrain\_loss.jpg}），就是這個數字隨訓練步數下降的紀錄。
+\end{mmbox}
+
+\section{導數：參數的「敏感度」}
+
+假設只有一個參數 $w$。如果我把 $w$ 增加一點點 $h$，loss 會變多少？
+\[
+\frac{dL}{dw} \approx \frac{L(w+h)-L(w)}{h}
+\]
+這就是導數：\textbf{loss 對這個參數的敏感度}。它告訴你兩件事：
+\begin{itemize}
+  \item \textbf{符號}：正的代表「$w$ 加大，loss 變大」，所以要把 $w$ 調小；負的則反之。
+  \item \textbf{大小}：絕對值越大，代表在目前這個位置附近，這個參數對 loss 的影響越大。
+\end{itemize}
+
+\begin{icbox}[導數 = 靈敏度分析]
+你做過 timing ECO：想知道把某顆 cell 從 X1 換成 X2，critical path 的 slack 會改善多少。SPICE 也有 \code{.sens} 分析，算輸出對每個元件參數的敏感度。導數就是同一個概念：\textbf{輸出（loss）對某個旋鈕（參數）的靈敏度}。訓練就是根據靈敏度，一次把所有旋鈕往「讓 slack 變好」的方向轉一點。
+\end{icbox}
+
+\section{梯度與梯度下降}
+
+參數不只一個時，對每個參數各求一個（偏）導數，排成一個向量，就叫\textbf{梯度}：
+\[
+\nabla_\theta L = \left(\frac{\partial L}{\partial \theta_1},\ \frac{\partial L}{\partial \theta_2},\ \dots,\ \frac{\partial L}{\partial \theta_n}\right)
+\]
+梯度有一個數學性質：它指向 \textbf{loss 上升最快的方向}。所以往反方向走一小步，loss 就會下降。這就是\textbf{梯度下降}：
+
+
+\[
+\boxed{\ \theta \leftarrow \theta - \eta\,\nabla_\theta L\ }
+\]
+$\eta$（eta）叫\textbf{學習率}（learning rate），決定每一步走多遠。重複這一步幾千幾萬次，就是「訓練」。
+
+\begin{derivbox}[為什麼梯度是上升最快的方向]
+站在某一點，往單位方向 $u$（$|u|=1$）走一小步 $h$，loss 的變化大約是（多變數的一階泰勒展開）
+\[
+L(\theta+hu)-L(\theta)\approx h\,\nabla L\cdot u=h\,|\nabla L|\,|u|\cos\phi=h\,|\nabla L|\cos\phi
+\]
+（展開就是 $L(\theta)+h\sum_i\frac{\partial L}{\partial\theta_i}u_i$，這個加總正是內積。）$\phi$ 是 $u$ 跟梯度的夾角（第 1 課的內積）。$\cos\phi$ 最大是 1，發生在 $u$ 跟梯度同方向：上升最快；$\cos\phi=-1$（反方向）時下降最快。跟梯度垂直的方向，loss 幾乎不變。
+\end{derivbox}
+
+\subsection{手算一次}
+只有一個資料點 $(x, y) = (2, 10)$，模型 $\hat y = wx$，目前 $w=3$，loss $L=(wx-y)^2$。
+\begin{align*}
+\text{預測}\quad &\hat y = 3\times 2 = 6, \qquad L = (6-10)^2 = 16 \\
+\text{導數}\quad &\frac{dL}{dw} = 2(wx-y)\cdot x = 2(6-10)\times 2 = -16 \\
+\text{更新（}\eta=0.05\text{）}\quad &w \leftarrow 3 - 0.05\times(-16) = 3.8 \\
+\text{再算一次}\quad &\hat y = 7.6,\qquad L = (7.6-10)^2 = 5.76 \quad\text{（從 16 降到 5.76）}
+\end{align*}
+導數是負的 → $w$ 應該變大 → 更新後 $w$ 從 3 變 3.8 → loss 下降。正確答案是 $w=5$，多走幾步就會收斂過去。
+
+\subsection{學習率要選多大}
+\begin{center}\includegraphics[width=\linewidth]{fig/lr.pdf}\end{center}
+在 $L(w)=(w-3)^2$ 上，從 $w=-1$ 出發走 8 步：太小的學習率走得很慢；太大的學習率每一步都跨過谷底，而且越跨越遠，最後發散（在真正的訓練裡，loss 常會一路爆到 \code{inf} 或 \code{nan}）。實務上選學習率靠經驗和實驗，MiniMind pretrain 用 $5\times10^{-4}$（\code{train\_pretrain.py} 第 80 行）。
+\begin{derivbox}[學習率太大為什麼會發散]
+看圖上的例子 $L(w)=(w-3)^2$，導數 $2(w-3)$。更新一次：
+\[
+w_{\text{新}}-3=w-3-\eta\cdot2(w-3)=(1-2\eta)(w-3)
+\]
+離最低點的距離每一步乘上 $(1-2\eta)$。$|1-2\eta|<1$，也就是 $0<\eta<1$ 時，距離越來越小、收斂；$\eta=0.5$ 時一步到位；$\eta>1$ 時 $|1-2\eta|>1$，每一步都跨過谷底而且越跨越遠——發散。一般的函數也類似：曲面越彎（二次導數越大），能用的學習率上限越小，大約是 $2/\text{彎曲程度}$。例如 3.1 節的 $L=(2w-10)^2$，二次導數是 8，上限是 $\eta<0.25$。
+\end{derivbox}
+
+
+\section{六千萬個參數，梯度怎麼算？}
+
+用第 2 節的近似公式算梯度，每個參數都要多跑一次模型。MiniMind 有 6390 萬個參數，就要跑 6390 萬次——完全不可能。
+
+解法是\textbf{反向傳播}（backpropagation）：只要\textbf{跑一次 forward、再跑一次 backward}，就能精確拿到\emph{所有}參數的梯度。核心工具是微積分的\textbf{鏈鎖律}：
+\[
+\frac{\partial L}{\partial w} = \frac{\partial L}{\partial u}\cdot\frac{\partial u}{\partial w}
+\]
+意思是：只要知道「loss 對下一個中間值 $u$ 的敏感度」，乘上「$u$ 對 $w$ 的敏感度」，就得到「loss 對 $w$ 的敏感度」。如果 $w$ 同時影響好幾個中間值（計算圖裡有分岔），就把每條路徑的結果\textbf{相加}。
+
+把 $L=(wx+b-y)^2$ 拆成一步一步的運算，畫成一張圖（\textbf{計算圖}）。設 $w=3,\ b=1,\ x=2,\ y=10$：
+
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,
+  op/.style={circle,draw=accent,fill=accent!10,minimum size=8mm,inner sep=0},
+  var/.style={rectangle,rounded corners=2pt,draw=gray,fill=white,minimum width=9mm,minimum height=6mm},
+  fw/.style={-{Stealth},thick,accent},
+  node distance=1.3cm]
+  \node[var] (w) {$w$=3};
+  \node[var,below=0.6cm of w] (x) {$x$=2};
+  \node[op,right=1.0cm of $(w)!0.5!(x)$] (mul) {$\times$};
+  \node[var,above=0.6cm of mul] (b) {$b$=1};
+  \node[op,right=1.4cm of mul] (add) {$+$};
+  \node[var,below=0.9cm of add] (y) {$y$=10};
+  \node[op,right=1.4cm of add] (sub) {$-$};
+  \node[op,right=1.4cm of sub] (sq) {$(\cdot)^2$};
+  \node[var,right=1.0cm of sq] (L) {$L$};
+  \draw[fw] (w) -- (mul); \draw[fw] (x) -- (mul);
+  \draw[fw] (mul) -- node[above]{6} (add); \draw[fw] (b) -| (add);
+  \draw[fw] (add) -- node[above]{$\hat y$=7} (sub); \draw[fw] (y) -| (sub);
+  \draw[fw] (sub) -- node[above]{$e$=$-3$} (sq); \draw[fw] (sq) -- node[above]{9} (L);
+  % backward（紅色：每條邊上 loss 對該值的梯度）
+  \node[text=red!70!black] at ($(add)!0.5!(sub)+(0,-0.45)$) {$-6$};
+  \node[text=red!70!black] at ($(sub)!0.5!(sq)+(0,-0.45)$) {$-6$};
+  \node[text=red!70!black] at ($(mul)!0.5!(add)+(0,-0.45)$) {$-6$};
+  \node[text=red!70!black,anchor=east] at ($(b.west)+(-0.1,0)$) {$\partial L/\partial b=-6$};
+  \node[text=red!70!black,anchor=east] at ($(w.west)+(-0.1,0)$) {$\partial L/\partial w=-6\times x=-12$};
+\end{tikzpicture}
+\end{center}
+
+\begin{itemize}
+  \item \textbf{Forward（藍色）}：從左往右，算出每個中間值，最後得到 $L=9$。
+  \item \textbf{Backward（紅色，寫在每條邊下方）}：從右往左，每經過一個運算就乘上它的局部導數。$(\cdot)^2$ 的局部導數是 $2e$；$+$ 和 $-$ 的局部導數是 $\pm1$（原樣傳回去）；$\times$ 對 $w$ 的局部導數是 $x$。
+\end{itemize}
+每個節點只需要知道「自己的局部導數」，整張圖從右往左掃一遍，所有參數的梯度就同時出來了。backward 的運算量大約是 forward 的兩倍（每個運算要對輸入和權重各算一次梯度），而且不會因為參數變多，就要多跑幾次模型——不管有 2 個還是 6390 萬個參數，都是一次 forward 加一次 backward。
+
+\begin{icbox}[反向傳播 = STA 的 required time 反推]
+STA 對 timing graph 做兩趟走訪：forward 從 input 往 output 傳 \emph{arrival time}；backward 從 output 的 constraint 往回傳 \emph{required time}，每個節點兩者相減就得到 slack。兩趟都只走一遍 DAG，不管電路裡有幾百萬顆 cell。
+
+反向傳播一模一樣：forward 傳數值，backward 從 loss 往回傳「敏感度」。神經網路的計算圖就是一張 DAG，PyTorch 在 forward 時自動把這張圖記下來，你呼叫 \code{backward()} 時它就反著走一遍。
+\end{icbox}
+
+\section{為什麼是「反向」}
+其實也可以從左往右傳導數（\textbf{前向模式}）：一次傳遞算出「\textbf{某一個}輸入的變化，對所有中間值與輸出的影響」。要拿到 6390 萬個參數的梯度，就得傳 6390 萬次。\textbf{反向模式}一次傳遞算出「\textbf{某一個}輸出對所有輸入的敏感度」。訓練時輸出只有一個（loss，一個純量），輸入（參數）有幾千萬個，所以反向模式一次就夠——這就是反向傳播的效率來源。
+
+\begin{histbox}[梯度下降與反向傳播的歷史]
+梯度下降最早可追溯到 Cauchy 在 1847 年解方程組的方法。「反向模式自動微分」由 Linnainmaa 在 1970 年的碩士論文中提出。1986 年 Rumelhart、Hinton、Williams 在《Nature》上的論文展示了用它訓練多層神經網路，讓「反向傳播」廣為人知。之後的 Theano（2010）、TensorFlow（2015）、PyTorch（2016）等框架把它全部自動化——你只要寫 forward，backward 由框架產生。
+\end{histbox}
+
+\section{PyTorch 的 autograd}
+
+PyTorch 幫你把上面的事全自動做完。你只需要三個東西：
+
+\begin{minted}{python}
+import torch
+w = torch.tensor(3.0, requires_grad=True)   # 1. 標記「這個要算梯度」
+b = torch.tensor(1.0, requires_grad=True)
+x, y = torch.tensor(2.0), torch.tensor(10.0)
+
+L = (w * x + b - y) ** 2     # forward：PyTorch 邊算邊記下計算圖
+L.backward()                  # 2. 反向傳播
+print(w.grad, b.grad)         # 3. 讀梯度：tensor(-12.) tensor(-6.)
+\end{minted}
+
+跟上面的計算圖手算結果一模一樣。注意：
+\begin{itemize}
+  \item 梯度只會存進 \code{requires\_grad=True} 的\textbf{葉節點}（你自己建立的 tensor，例如參數）的 \code{.grad}；中間算出來的值（如 $\hat y$）預設不保留梯度。模型的參數（\code{nn.Parameter}，第 3 課）預設就是 \code{requires\_grad=True}；輸入資料 \code{x}、\code{y} 不用。
+  \item 不帶參數的 \code{backward()} 只能從\textbf{純量}出發。這就是為什麼 loss 要是一個數字——所有 token、所有句子的錯誤要先平均成一個值。
+\end{itemize}
+
+\subsection{手寫一個完整的梯度下降}
+\begin{minted}{python}
+w = torch.tensor(0.0, requires_grad=True)
+b = torch.tensor(0.0, requires_grad=True)
+xs = torch.tensor([1., 2., 3., 4.])
+ys = torch.tensor([3., 5., 7., 9.])        # 真正的關係：y = 2x + 1
+lr = 0.05
+
+for step in range(500):
+    loss = ((w * xs + b - ys) ** 2).mean() # forward
+    loss.backward()                         # backward
+    with torch.no_grad():                   # 更新參數這一步不要記進計算圖
+        w -= lr * w.grad
+        b -= lr * b.grad
+    w.grad.zero_()                          # 梯度歸零！（見下一節）
+    b.grad.zero_()
+
+print(w.item(), b.item())                   # ≈ 2.0, 1.0
+\end{minted}
+
+這 15 行就是\textbf{所有}神經網路訓練的骨架。MiniMind 的 \code{train\_pretrain.py} 只是把每一行換成更大、更完整的版本。
+
+\section{隨機梯度下降：用一小批資料估計梯度}
+真正的 loss 是\textbf{所有}訓練資料的平均：$L=\frac1N\sum_{i=1}^NL_i$。MiniMind 的預訓練資料有幾百萬句話，每走一步都要先把全部資料跑一遍，太慢了。
+
+做法：每一步只隨機抽一小批（mini-batch，例如 32 句）算平均 loss 和梯度，就拿來更新。這叫\textbf{隨機梯度下降}（stochastic gradient descent，SGD）。
+
+\textbf{為什麼可以？}如果每一筆資料被抽到的機會相同，一小批的平均梯度的\textbf{期望值}正好等於全部資料的梯度（平均的期望 = 期望的平均）。它是一個有雜訊、但方向「平均起來正確」的估計。這個想法可追溯到 Robbins 與 Monro（1951）的隨機近似法。
+
+\textbf{取捨}：batch 越大，估計越準、雜訊越小，但每一步越貴；batch 小則步伐多、雜訊大（適度的雜訊有時反而有助於跳出不好的區域）。所有資料被看過一遍叫一個 \textbf{epoch}。
+
+\section{兩個一定會踩的陷阱}
+
+\subsection{陷阱一：梯度會累加}
+\code{backward()} 不是把梯度\emph{寫入} \code{.grad}，而是\textbf{加上去}。如果你忘了歸零，第二步的梯度會變成「第一步 + 第二步」，訓練會亂掉。所以每次更新完都要清零（實務上用 \code{optimizer.zero\_grad()}，第 3 課）。
+
+\begin{mmbox}[MiniMind 故意利用累加：梯度累積]
+\code{trainer/train\_pretrain.py} 第 33–47 行（簡化）：
+\begin{minted}{python}
+res = model(input_ids, labels=labels)
+loss = res.loss + res.aux_loss                 # aux_loss 是 MoE 專用，這裡為 0
+loss = loss / args.accumulation_steps          # 第 36 行：先除以 8
+scaler.scale(loss).backward()                  # 第 38 行：梯度累加進 .grad（scaler 是混合精度用的，第 10 課）
+if step % args.accumulation_steps == 0:        # 第 40 行：每 8 步更新一次（原碼還多一個條件：最後一步也更新）
+    ...
+    scaler.step(optimizer)                     # 第 44 行：更新參數
+    optimizer.zero_grad(set_to_none=True)      # 第 47 行：這時才歸零
+\end{minted}
+每個小批次 32 句話。如果想要更大的 batch、顯存卻一次放不下，做法是連續跑 8 個小批次、只 backward 不更新，讓梯度在 \code{.grad} 裡\textbf{累加}起來（每次先除以 8，加完就是 8 個小批次 loss 的平均），第 8 次才更新。效果上接近一次用 $32\times8=256$ 句話訓練。這是「陷阱」被反過來當工具用的好例子。lab 第 7 題會讓你親手驗證：當每個小批次裡參與平均的元素數相同時，兩者的梯度在浮點誤差內相等。注意 MiniMind 的 loss 是對「非 -100 的 token」取平均，每個小批次的有效 token 數通常不同，所以在 MiniMind 裡這只是近似。
+\end{mmbox}
+
+\subsection{陷阱二：該關掉計算圖的時候要關}
+PyTorch 預設會把每個運算記進計算圖。兩種情況要明確關掉：
+\begin{itemize}
+  \item \textbf{更新參數時}：\code{w -= lr * w.grad} 本身不該被微分，所以包在 \code{with torch.no\_grad():} 裡（不包的話 PyTorch 會直接報錯）。
+  \item \textbf{推理（只用、不訓練）時}：不需要梯度，記計算圖只是浪費記憶體和時間。
+\end{itemize}
+
+\begin{mmbox}[第 261–262 行]
+\code{model\_minimind.py} 的 \code{generate} 函式上面掛了一個裝飾器：
+\begin{minted}{python}
+@torch.inference_mode()
+def generate(self, inputs=None, ...):
+\end{minted}
+\code{inference\_mode} 是 \code{no\_grad} 的加強版，整個生成過程都不記計算圖。
+\end{mmbox}
+
+\section{MiniMind 訓練迴圈裡的另外兩個設計}
+
+\subsection{學習率排程}
+MiniMind 不是用固定的學習率，而是每一步都重新算（\code{train\_pretrain.py} 第 29–31 行呼叫 \code{get\_lr}）。\code{trainer/trainer\_utils.py} 第 57–62 行：
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=57]{python}
+def get_lr(current_step, total_steps, lr, warmup_ratio=0.0):
+    warmup = max(1, int(warmup_ratio * total_steps)) if warmup_ratio > 0 else 0
+    if current_step < warmup:
+        return lr * (current_step + 1) / warmup
+    angle = math.pi * (current_step - warmup) / max(1, total_steps - warmup)
+    return lr * (0.1 + 0.45 * (1 + math.cos(angle)))
+\end{minted}
+\begin{center}\includegraphics[width=0.8\linewidth]{fig/lr_schedule.pdf}\end{center}
+前期用大步伐快速接近好的區域，後期用小步伐精細調整，從 $\eta$ 沿餘弦曲線降到 $0.1\eta$。可選的 warmup 則是一開始先從很小的學習率慢慢升上來，避免剛初始化時梯度很亂、一步跨太遠。
+
+\subsection{梯度裁剪}
+第 42 行：
+\begin{minted}{python}
+torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)   # grad_clip = 1.0
+\end{minted}
+把所有參數的梯度看成一個超長向量，如果它的長度（L2 norm）超過 1.0，就\textbf{等比例縮小}到 1.0；沒超過就不動。梯度的方向不變，只限制它的大小。
+
+它對更新量的影響要看 optimizer。對第 3 節的梯度下降（第 7 節的 SGD），更新量 $=\eta\times$梯度，裁剪直接限制了單步的大小。MiniMind 用的 AdamW（第 3 課）則不太一樣，它的步伐本來就大約是 $\eta$；裁剪的主要作用是防止某個怪 batch 的超大梯度帶歪它的內部狀態（第 3 課 Adam 的推導框之後再回頭看這句會更清楚）。
+\begin{icbox}[梯度裁剪 = slew rate limiter]
+偶爾某一批資料特別怪，算出來的梯度會暴大。梯度裁剪就像在訊號進入控制迴路之前加一個 clamp：不改變訊號的方向，只限制它的最大幅度，避免一個突波進入迴路、把迴路裡的狀態（對 SGD 是參數本身，對 AdamW 則還有它內部的移動平均）一下子打歪。
+\end{icbox}
+
+\section{小結}
+\begin{itemize}
+  \item 訓練 = 反覆執行 $\theta \leftarrow \theta - \eta\nabla_\theta L$。
+  \item 梯度是 loss 對每個參數的敏感度，靠反向傳播（鏈鎖律在計算圖上從右往左走一遍）一次算完。
+  \item PyTorch 三件套：\code{requires\_grad=True}、\code{loss.backward()}、讀 \code{.grad}。
+  \item 梯度會累加：每次更新完要歸零；MiniMind 反過來利用這點做梯度累積。
+  \item 更新參數和推理時要關掉計算圖（\code{no\_grad} / \code{inference\_mode}）。
+  \item 學習率太小走不動、太大會發散；MiniMind 用餘弦排程，並把梯度 norm 裁剪在 1.0 以內。
+\end{itemize}
+
+\begin{trybox}[接下來]
+\code{lab.ipynb} 共 7 題：數值微分、autograd、驗證計算圖、手寫梯度下降擬合直線、忘記歸零的後果、學習率實驗、親手驗證「梯度累積 = 大 batch」；最後有一個梯度裁剪的加碼題。
+\end{trybox}
+
+
+\section{對照 MiniMind 程式碼}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 出現在哪裡 \\
+\midrule
+學習率 $\eta$ & \code{train\_pretrain.py} 80 & 預設 $5\times10^{-4}$ \\
+學習率排程（含 warmup） & 29–31；\code{trainer\_utils.py} 57–62 & \code{get\_lr} \\
+backward（反向傳播） & 38 & \code{scaler.scale(loss).backward()} \\
+梯度累積 & 36、40、47 & 除以 8、每 8 步更新、更新後才歸零 \\
+梯度裁剪 & 42 & \code{clip\_grad\_norm\_(..., 1.0)} \\
+參數更新 & 44 & \code{scaler.step(optimizer)} \\
+mini-batch & 79 & \code{batch\_size=32} \\
+關掉計算圖 & \code{model\_minimind.py} 261 & \code{@torch.inference\_mode()} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{習題}
+\begin{enumerate}
+  \item 用數值微分（$h=10^{-4}$）估計 $L(w)=w^3$ 在 $w=2$ 的導數，跟解析解比較。
+  \item 第 3.1 節的手算，如果學習率改成 0.2，走一步之後 $w$ 是多少？loss 變大還是變小？改成 0.3 呢？
+  \item 對 $L(w)=4(w-1)^2$，學習率的上限是多少才不會發散？
+  \item 畫出 $L=(wx+b-y)^2$ 的計算圖，手算 $w=1,b=0,x=3,y=5$ 時的 $\partial L/\partial w$、$\partial L/\partial b$。
+  \item 證明：如果每筆資料被抽到的機率相同，mini-batch 平均梯度的期望值等於全部資料的平均梯度。
+  \item 為什麼 \code{backward()} 要從一個純量出發？如果有兩個 loss，該怎麼辦？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item PyTorch 官方教學 \emph{A Gentle Introduction to torch.autograd}。
+  \item 3Blue1Brown，〈神經網路〉系列第 2–4 集（梯度下降、反向傳播）。
+  \item Rumelhart, Hinton, Williams, \emph{Learning Representations by Back-propagating Errors}, Nature, 1986.
+  \item Baydin et al., \emph{Automatic Differentiation in Machine Learning: a Survey}, 2018.
+\end{itemize}
+
+\end{document}

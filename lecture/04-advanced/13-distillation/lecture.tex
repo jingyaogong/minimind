@@ -1,0 +1,290 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+\renewcommand{\lecturechapter}{第 4 章 進階訓練}
+
+\begin{document}
+\makelecturetitle{13}{知識蒸餾}{讓小模型向大模型學：軟標籤、KL 散度、溫度與 $T^2$}{5–6 小時}
+
+\begin{goals}
+  \item 說得出蒸餾想解決的問題，以及「軟標籤」比「標準答案」多了什麼資訊
+  \item 理解 KL 散度的定義與性質，證明它非負，並推導出「最小化 KL＝用老師的機率當答案的交叉熵」
+  \item 理解溫度如何讓分布變平，並推導為什麼蒸餾 loss 要乘上 $T^2$
+  \item 分得清黑盒蒸餾與白盒蒸餾、前向 KL 與反向 KL
+  \item 認識蒸餾的演進：模型壓縮（2006）、Hinton 的蒸餾（2015）、DistilBERT、大型語言模型時代的蒸餾
+  \item 逐行對照 \code{train\_distillation.py}
+\end{goals}
+
+\textbf{先修}：第 4 課（softmax、交叉熵）、第 5 課（softmax 的偏微分）、第 11 課（SFT、loss mask）、第 9 課（MoE，本課的老師模型）。
+
+\section{問題：大模型好，但太貴}
+大模型能力強，但推理時又慢又吃記憶體（第 8 課）。我們想要一個\textbf{小}模型，表現盡量接近大模型。
+
+\textbf{一句話}：讓小模型不只看標準答案，還看大模型「怎麼想」。比喻：學生自己讀課本、對答案，跟名師坐在旁邊說「這題選 A，但 C 也很接近，B 完全不對」，後者學得快得多。
+
+最直接的做法是拿同樣的資料訓練小模型——但小模型參數少，只看 0／1 的標準答案，要非常多例子才歸納得出規律，學得比較差。蒸餾（distillation）的想法是：\textbf{已經訓練好的大模型（老師）知道的，比訓練資料上的標準答案更多}，讓小模型（學生）直接向老師學。
+
+\section{軟標籤：老師多知道什麼}
+
+\subsection{硬標籤 vs 軟標籤}
+\textbf{一句話}：標準答案只說「哪個對」，老師的機率分布還告訴你「其他選項有多接近對」。
+
+前文「我喜歡吃」，訓練資料上的下一個字是「蘋」（蘋果）。
+\begin{itemize}
+  \item \textbf{硬標籤}（hard label，標準答案）：「蘋」的機率 1，其他全部 0。
+  \item \textbf{軟標籤}（soft label，老師的輸出）：例如「蘋」0.4、「香」（香蕉）0.3、「飯」0.2……「石」（石頭）0.0001。
+\end{itemize}
+軟標籤多出來的資訊：「香蕉」也是很合理的答案，「石頭」則幾乎不可能。這些「錯誤答案之間的相對關係」，Hinton 在演講中稱為 \textbf{dark knowledge}（暗知識）。只看硬標籤，學生要看非常多例子才能自己歸納出來；看軟標籤，一個例子就同時學到很多。
+
+\begin{histbox}[蒸餾的演進]
+\textbf{2006：模型壓縮。}Buciluă、Caruana、Niculescu-Mizil 用一大群模型（ensemble，好幾個模型投票）幫大量資料打標籤——資料多半是用他們提出的 MUNGE 等方法人工合成的——再用這些標籤訓練一個小網路。小網路約小上千倍，表現接近整群模型。
+
+\textbf{2014：}Ba 與 Caruana 的〈Do Deep Nets Really Need to be Deep?〉讓淺層網路直接去擬合深層網路的 logits，淺層網路的表現大幅提升。
+
+\textbf{2015：知識蒸餾。}Hinton、Vinyals、Dean 的〈Distilling the Knowledge in a Neural Network〉提出用\textbf{溫度}讓老師的分布變平、凸顯暗知識，並推導出要乘上 $T^2$ 的理由（本課 3.4 節）。「蒸餾」這個名字就來自這篇；可以把它想成化學的蒸餾：升溫，把精華分離出來。
+
+\textbf{2019：DistilBERT。}Sanh 等人把 BERT 蒸餾成小 40\%、快 60\% 的模型，保留約 97\% 的語言理解能力。
+
+\textbf{2016：序列級蒸餾。}Kim \& Rush 在機器翻譯上直接拿老師\textbf{生成的整段文字}當訓練資料。到了大型語言模型時代，這成為主流：大量的開源模型都用這種方式向更強的模型學（第 11 課的 Alpaca、DeepSeek-R1 的蒸餾小模型）。也有研究改進蒸餾的目標，例如 MiniLLM（Gu 等, 2023）改用反向 KL（3.6 節），GKD（Agarwal 等, 2024）讓學生在自己生成的文字上向老師學（學生自己寫一段，老師逐字給出它的機率分布）。
+\end{histbox}
+
+\section{原理}
+
+\subsection{KL 散度：兩個分布差多遠}
+要讓學生的分布 $q$ 接近老師的分布 $p$，需要一個「距離」。最常用的是 \textbf{KL 散度}（Kullback–Leibler divergence）。白話：如果真實的分布是 $p$，你卻用 $q$ 去猜，平均會多付出多少「驚訝」（$-\log$ 機率）。比喻：拿一張不太準的地圖導航，平均多繞多少路。本課的 $\log$ 都是自然對數 $\ln$，跟 PyTorch 一致。
+\[
+\mathrm{KL}(p\,\|\,q)=\sum_i p_i\log\frac{p_i}{q_i}
+\]
+\textbf{手算}：老師 $p=(0.7,\ 0.2,\ 0.1)$，學生 $q=(0.5,\ 0.3,\ 0.2)$：
+\[
+\mathrm{KL}(p\|q)=0.7\ln\tfrac{0.7}{0.5}+0.2\ln\tfrac{0.2}{0.3}+0.1\ln\tfrac{0.1}{0.2}=0.2355-0.0811-0.0693\approx0.085
+\]
+反過來算 $\mathrm{KL}(q\|p)\approx0.092$——\textbf{KL 不對稱}，所以它不是嚴格意義的距離。
+
+\begin{derivbox}[KL 永遠 $\ge0$，而且只有 $p=q$ 時等於 0]
+用一個不等式：$\ln x\le x-1$（$x>0$），只有 $x=1$ 時等號成立（畫出 $\ln x$ 和直線 $x-1$，直線在 $x=1$ 處切於曲線，其他地方都在上方）。約定 $0\log0=0$，只對 $p_i>0$ 的項求和：
+\[
+-\mathrm{KL}(p\|q)=\sum_{p_i>0}p_i\ln\frac{q_i}{p_i}\le\sum_{p_i>0}p_i\Big(\frac{q_i}{p_i}-1\Big)=\sum_{p_i>0}q_i-1\le1-1=0
+\]
+所以 $\mathrm{KL}(p\|q)\ge0$。等號要求每一項的 $q_i/p_i=1$，也就是 $p=q$。
+\end{derivbox}
+
+\subsection{最小化 KL ＝ 用軟標籤做交叉熵}
+把 KL 拆開：
+\[
+\mathrm{KL}(p\|q)=\underbrace{-\sum_ip_i\log q_i}_{\text{交叉熵 }H(p,q)}-\underbrace{\Big(-\sum_ip_i\log p_i\Big)}_{\text{老師自己的熵 }H(p)}
+\]
+\textbf{熵} $H(p)$ 是分布本身有多不確定：全押一個答案時是 0，例如 $(0.5,0.5)$ 是 $\ln2\approx0.69$，越平越大。用 3.1 節的數字驗算：$H(p,q)\approx0.887$、$H(p)\approx0.802$，相減 $0.085$，正是 KL。$H(p)$ 只跟老師有關，對學生來說是常數。所以\textbf{對學生而言，最小化 KL 等於最小化「以老師的機率為答案」的交叉熵}。第 4 課的交叉熵只是一個特例：答案是 one-hot（硬標籤）時，$-\sum_ip_i\log q_i$ 只剩下正確答案那一項 $-\log q_{\text{答案}}$。
+
+\subsection{溫度：把分布變平}
+老師很有把握時，它的分布很尖：正確答案 0.99，其他的都很小，暗知識幾乎看不見。解法是在 softmax 之前把 logits 除以\textbf{溫度} $T$：
+\[
+p_i=\frac{e^{z_i/T}}{\sum_je^{z_j/T}}
+\]
+\textbf{手算}：logits $z=(3,\ 1,\ 0)$：
+\begin{center}\small
+\begin{tabular}{lc}
+\toprule
+溫度 & softmax$(z/T)$ \\
+\midrule
+$T=1$ & $(0.844,\ 0.114,\ 0.042)$ \\
+$T=2$ & $(0.629,\ 0.231,\ 0.140)$ \\
+$T=5$ & $(0.451,\ 0.302,\ 0.247)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+$T$ 越大越平，次要選項的機率被「放大」到看得見；$T\to\infty$ 變成均勻分布，$T\to0$ 變成只有最大那個是 1（最大值唯一時）。蒸餾時，\textbf{老師和學生用同一個溫度}，在變平的分布上比較；推理時學生仍用 $T=1$——溫度只是訓練時用來「放大看清楚暗知識」的放大鏡。（這跟第 6 課生成時的溫度是同一個運算，只是目的不同。）
+
+\subsection{為什麼要乘 $T^2$}
+
+\begin{derivbox}[蒸餾 loss 的梯度隨 $1/T^2$ 縮小]
+學生的 logits 是 $z_i$，老師的是 $v_i$，$q_i=\mathrm{softmax}(z/T)_i$、$p_i=\mathrm{softmax}(v/T)_i$。KL 對學生的梯度等於交叉熵 $-\sum_kp_k\log q_k$ 的梯度（$H(p)$ 是常數）。用第 5 課 softmax 的偏微分 $\partial q_k/\partial u_i=q_k(\delta_{ki}-q_i)$（$u=z/T$，而 $u$ 對 $z$ 的導數是 $1/T$）：
+\[
+\frac{\partial}{\partial z_i}\Big(-\sum_kp_k\log q_k\Big)=-\frac1T\sum_kp_k\frac{q_k(\delta_{ki}-q_i)}{q_k}=-\frac1T\Big(p_i-q_i\sum_kp_k\Big)=\frac1T\,(q_i-p_i)
+\]
+最後一步用了 $\sum_kp_k=1$。（硬標籤時 $p$ 是 one-hot，就是「預測減答案」。）
+
+當 $T$ 遠大於 logits 的大小時，用 $e^x\approx1+x$（$x$ 很小）：設共有 $N$ 個類別，且學生與老師的 logits \textbf{各自}平均為 0（$\sum_jz_j=\sum_jv_j=0$；各自加減常數不影響 softmax，可以這樣假設）。分母 $\sum_j(1+z_j/T)=N+\frac1T\sum_jz_j=N$：
+\[
+q_i\approx\frac{1+z_i/T}{N},\qquad p_i\approx\frac{1+v_i/T}{N}
+\quad\Rightarrow\quad
+\frac{1}{T}(q_i-p_i)\approx\frac{1}{NT^2}(z_i-v_i)
+\]
+梯度的大小大約隨 $1/T^2$ 縮小。如果蒸餾 loss 跟一般的交叉熵（溫度 1）相加，換一個溫度，兩者的相對比重就跟著大幅改變。所以 Hinton 等人把蒸餾 loss 乘上 $T^2$，讓它的梯度大小大致不隨溫度改變。這也順便說明了：在高溫下，梯度正比於 $z_i-v_i$，正是平方誤差 $\frac12(z_i-v_i)^2$ 的梯度——蒸餾近似於讓學生的 logits 直接去擬合老師的 logits，也就是 2014 年 Ba 與 Caruana 的做法（Hinton 的論文把這個想法歸於 Caruana 等人的工作）。
+
+\textbf{手算}：學生 $z=(1,0,-1)$、老師 $v=(2,0,-2)$，看第 1 個分量的梯度 $\frac1T(q_1-p_1)$：
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+ & $T=1$ & $T=2$ & $T=5$ & $T=10$ \\
+\midrule
+梯度 & $-0.202$ & $-0.079$ & $-0.014$ & $-0.0035$ \\
+乘 $T^2$ 後 & $-0.20$ & $-0.32$ & $-0.35$ & $-0.35$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+不乘的話，梯度隨溫度快速變小；乘上 $T^2$ 後，高溫時趨於穩定（$T=10$ 的近似式 $(z_1-v_1)/(NT^2)=-1/300\approx-0.0033$，很準）。注意 MiniMind 用 $T=1.5$，不在「高溫」範圍，這個推導只是粗略的理由，但乘 $T^2$ 已經是慣例。
+\end{derivbox}
+
+\subsection{完整的 loss}
+\[
+\mathcal{L}=\alpha\cdot\underbrace{\mathrm{CE}(\text{硬標籤},q_{T=1})}_{\text{跟標準答案學}}+(1-\alpha)\cdot\underbrace{T^2\,\mathrm{KL}(p_T\,\|\,q_T)}_{\text{跟老師學}}
+\]
+$\alpha$ 決定兩者的比重（跟第 9 課輔助 loss 的係數無關）。$\alpha=1$ 是只看標準答案（普通的 SFT），$\alpha=0$ 是只向老師學。手算：$\mathrm{CE}=2.0$、$\mathrm{KL}=0.1$、$T=1.5$、$\alpha=0.5$，總 loss $=0.5\times2.0+0.5\times2.25\times0.1\approx1.11$。為什麼還保留硬標籤？老師也會錯，標準答案可以把學生拉回來。
+
+\subsection{前向 KL 與反向 KL}
+$\mathrm{KL}(p\|q)$ 叫\textbf{前向 KL}：在老師機率高的地方（$p_i$ 大），學生的 $q_i$ 如果很小，$\log(p_i/q_i)$ 很大，懲罰很重。所以學生被迫\textbf{在老師認為可能的每個地方都放一些機率}（mode covering，覆蓋所有可能）。
+
+$\mathrm{KL}(q\|p)=\sum_iq_i\log(q_i/p_i)$ 叫\textbf{反向 KL}：老師認為不可能（$p_i\to0$）而學生卻放了機率（$q_i>0$）的地方，$\log(q_i/p_i)$ 會爆大；但學生在某處放 0 機率（$q_i=0$）則那一項就是 0、不受罰。所以學生只要避免在老師認為不可能的地方放機率，可以只專注在老師的某一個高峰（mode，分布的峰值，mode seeking）。
+
+例子：老師有兩個高峰，「蘋」0.45、「香」0.45，中間的字都很低；學生能力有限，只能做出一個峰。前向 KL 會逼學生把峰放在兩者之間、兩邊都照顧到（反而落在老師覺得不好的中間地帶）；反向 KL 讓學生乾脆挑一個峰。數字上：$p=(0.5,0.5)$、$q=(0.9,0.1)$ 時，$\mathrm{KL}(p\|q)\approx0.511$、$\mathrm{KL}(q\|p)\approx0.368$——前向 KL 對「漏掉一個峰」罰得更重。對能力有限的小模型來說，硬要覆蓋老師的所有可能，可能會在中間的空白處放機率，生成出奇怪的文字；所以有研究（MiniLLM）主張生成任務用反向 KL。MiniMind 用的是前向 KL，也是 Hinton 原始的做法。
+
+\subsection{黑盒與白盒}
+\begin{itemize}
+  \item \textbf{黑盒蒸餾}：只拿得到老師\textbf{生成的文字}（例如透過 API）。做法就是把老師的回答當作 SFT 資料（第 11 課），也就是序列級蒸餾。最常見，限制最少。
+  \item \textbf{白盒蒸餾}：拿得到老師的 \textbf{logits}，可以用本節的 KL 讓學生擬合整個分布，資訊更多。但需要老師和學生用\textbf{相容的詞表}——不同的 tokenizer，第 $i$ 個 logit 代表的字根本不一樣（同一個編號 500，在一個詞表是「蘋」，在另一個可能是「the」），沒辦法逐一比較。
+\end{itemize}
+MiniMind 的 \code{train\_distillation.py} 是白盒蒸餾：老師和學生用同一個 tokenizer。
+
+\section{對照 MiniMind 程式碼}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 程式碼怎麼做 \\
+\midrule
+$T^2\,\mathrm{KL}(p_T\|q_T)$ & 25–38 & \code{distillation\_loss} \\
+老師不更新 & 44–46、62–64、202–204 & \code{eval()}、\code{requires\_grad\_(False)}、\code{no\_grad} \\
+詞表對齊 & 65–66 & 只取前 \code{vocab\_size\_student} 個 logits \\
+只在回答的位置算（loss mask） & 51、71、78、85–86 & 跟 SFT 一樣 \\
+硬標籤的交叉熵 & 70–80 & \\
+$\alpha\,\mathrm{CE}+(1-\alpha)\,T^2\mathrm{KL}$ & 93 & \\
+超參數 & 146、157–167 & $\alpha=0.5$、$T=1.5$、學習率 $5\times10^{-6}$ \\
+\bottomrule
+\end{tabularx}
+\end{center}
+（行號都是 \code{trainer/train\_distillation.py}。）
+
+\subsection{蒸餾 loss（第 25–38 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=25]{python}
+def distillation_loss(student_logits, teacher_logits, temperature=1.0, reduction='batchmean'):
+    if student_logits.size(0) == 0 and reduction == 'batchmean':
+        return student_logits.sum() * 0.0
+    with torch.no_grad():
+        teacher_probs = F.softmax(teacher_logits / temperature, dim=-1).detach()
+
+    student_log_probs = F.log_softmax(student_logits / temperature, dim=-1)
+
+    kl = F.kl_div(
+        student_log_probs,
+        teacher_probs,
+        reduction=reduction
+    )
+    return (temperature ** 2) * kl
+\end{minted}
+\begin{itemize}
+  \item 第 29 行：老師的 $p_T=\mathrm{softmax}(v/T)$。在 \code{no\_grad} 裡、又 \code{detach}（第 9 課：切斷計算圖）——老師是答案，不參與學習。
+  \item 第 31 行：學生的 $\log q_T$。用 \code{log\_softmax} 一次算出對數機率，比先 softmax 再取 log 更穩定（不會出現 $\log0$）。
+  \item 第 33–37 行：\code{F.kl\_div(input, target)} 的約定是 \code{input} 給\textbf{學生的對數機率}、\code{target} 給\textbf{老師的機率}，算出的是 $\sum_ip_i(\log p_i-\log q_i)=\mathrm{KL}(p\|q)$，前向 KL（3.6 節）。這個參數順序很容易弄反，是常見的 bug。\code{reduction='batchmean'} 表示「對所有項加總，再除以第一維的大小」：這裡每一列是一個 token 位置，所以結果是每個 token 的平均 KL。
+  \item 第 38 行：乘 $T^2$（3.4 節）。
+  \item 第 26–27 行：這個 batch 沒有任何要算的位置時（列數為 0），\code{batchmean} 會除以 0 得到 \code{nan}；這裡改成回傳一個值為 0、但仍連著計算圖的張量。
+\end{itemize}
+
+\subsection{一步訓練（第 48–93 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=51]{python}
+        loss_mask = (labels[..., 1:] != -100).float()
+\end{minted}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=57]{python}
+        with autocast_ctx:
+            res = model(input_ids)
+            student_logits = res.logits[..., :-1, :].contiguous()
+
+        # 教师模型前向传播（只在eval & no_grad）
+        if teacher_model is not None:
+            with torch.no_grad():
+                teacher_logits = teacher_model(input_ids).logits[..., :-1, :].contiguous()
+                vocab_size_student = student_logits.size(-1)
+                teacher_logits = teacher_logits[..., :vocab_size_student]
+
+        # ========== 计算损失 ==========
+        # 1) Ground-Truth CE Loss
+        shift_labels = labels[..., 1:].contiguous()
+        loss_mask_flat = loss_mask.view(-1)
+        ce_loss = F.cross_entropy(
+            student_logits.view(-1, student_logits.size(-1)),
+            shift_labels.view(-1),
+            ignore_index=-100,
+            reduction='none'
+        )
+        ce_loss_raw = torch.sum(ce_loss * loss_mask_flat) / (loss_mask_flat.sum() + 1e-8)
+        if lm_config_student.use_moe: ce_loss = ce_loss_raw + res.aux_loss
+        else: ce_loss = ce_loss_raw
+
+        # 2) Distillation Loss
+        if teacher_model is not None:
+            distill_loss = distillation_loss(
+                student_logits.view(-1, student_logits.size(-1))[loss_mask_flat == 1],
+                teacher_logits.view(-1, teacher_logits.size(-1))[loss_mask_flat == 1],
+                temperature=temperature
+            )
+        else:
+            distill_loss = torch.tensor(0.0, device=args.device)
+
+        # 3) 总损失 = alpha * CE + (1-alpha) * Distill
+        loss = (alpha * ce_loss + (1 - alpha) * distill_loss) / args.accumulation_steps
+\end{minted}
+\begin{itemize}
+  \item 第 58–59 行（學生）與第 64 行（老師）：都取 \code{[..., :-1, :]}，也就是第 4 課的錯位——位置 $t$ 的 logits 預測第 $t+1$ 個字，對齊第 70 行的 \code{labels[..., 1:]}。
+  \item 第 66 行：只取前 \code{vocab\_size\_student} 個 logits。如果老師的詞表比較大（多了一些字在最後面），截掉多的部分，讓兩邊逐一對應。這只在「老師的詞表是學生的延伸、前面完全相同」時才正確——3.7 節的「相容的詞表」。
+  \item 第 51 行：\code{loss\_mask} 標出 label 不是 $-100$ 的位置，也就是 SFT 資料裡 assistant 的回答（第 11 課）。第 85–86 行用它挑出這些位置，\textbf{只在回答上蒸餾}；問題部分不算，跟 SFT 的道理一樣。
+  \item 第 72–78 行：硬標籤的交叉熵，先 \code{reduction='none'} 得到每個位置的 loss，再用 mask 加權平均。第 79 行如果學生是 MoE，加上輔助 loss（第 9 課）。
+  \item 第 93 行：$\alpha\cdot\mathrm{CE}+(1-\alpha)\cdot T^2\mathrm{KL}$，再除以累積步數（第 2 課）。注意 CE 沒有除以溫度——3.5 節公式裡的 $q_{T=1}$。
+\end{itemize}
+
+\subsection{設定（第 146、157–167、200–204 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=161]{python}
+    parser.add_argument('--student_use_moe', default=0, type=int, choices=[0, 1], help="学生模型是否使用MoE（0=否，1=是）")
+    parser.add_argument('--teacher_use_moe', default=1, type=int, choices=[0, 1], help="教师模型是否使用MoE（0=否，1=是）")
+    parser.add_argument('--from_student_weight', default='full_sft', type=str, help="学生模型基于哪个权重")
+    parser.add_argument('--from_teacher_weight', default='full_sft', type=str, help="教师模型基于哪个权重")
+    parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="是否自动检测&续训（0=否，1=是）")
+    parser.add_argument('--alpha', default=0.5, type=float, help="CE损失权重，总损失=alpha*CE+(1-alpha)*KL")
+    parser.add_argument('--temperature', default=1.5, type=float, help="蒸馏温度（推荐范围1.0-2.0）")
+\end{minted}
+\begin{itemize}
+  \item 預設老師是 \textbf{MoE} 版、學生是 dense 版（第 161–162 行），兩者都從 \code{full\_sft} 權重開始（第 163–164 行），尺寸都是 768 維、8 層。第 140 行的註解說明：這是在\textbf{模擬}「大模型教小模型」（MoE 總參數較多，但每個 token 實際用到的參數跟學生差不多，所以這只是示範流程，不期待明顯的提升）；也可以改成更大的 \code{teacher\_hidden\_size}。
+  \item 第 166–167 行：$\alpha=0.5$、$T=1.5$（說明寫建議 1.0–2.0）。
+  \item 第 146 行：學習率 $5\times10^{-6}$，比 SFT 還小——學生已經是 SFT 過的模型，只是再往老師靠一點。
+  \item 第 202–204 行：載入老師、切成評估模式、凍結所有參數。第 44–46 行在每個 epoch 開始時又確認一次。
+\end{itemize}
+
+\section{實作}
+\code{lab.ipynb} 共 4 題：
+\begin{enumerate}
+  \item 溫度讓軟標籤變平：看同一組 logits 在不同溫度下的分布（3.3 節）。
+  \item 手算 KL，對照 \code{F.kl\_div} 與 MiniMind 的 \code{distillation\_loss}（3.1 節、4.1 節）。
+  \item $T^2$ 的作用：比較乘與不乘 $T^2$ 時梯度大小隨溫度的變化（3.4 節）。
+  \item 迷你蒸餾實驗：一個較大的老師、一個較小的學生，比較 $\alpha=1$（只用硬標籤）、$0.5$（混合）、$0$（只向老師學）三種學生在沒看過的資料上的表現（第 2 節、3.5 節）。
+\end{enumerate}
+
+\section{習題}
+\begin{enumerate}
+  \item 為什麼說軟標籤比硬標籤有更多資訊？舉一個語言模型的例子。
+  \item 手算 $p=(0.5,0.5)$、$q=(0.9,0.1)$ 的 $\mathrm{KL}(p\|q)$ 與 $\mathrm{KL}(q\|p)$。哪一個比較大？用「覆蓋」與「專注」解釋。
+  \item 證明：當 $p$ 是 one-hot（硬標籤）時，$\mathrm{KL}(p\|q)$ 就是第 4 課的交叉熵。
+  \item 手算 logits $(2,0)$ 在 $T=1$、$T=4$ 時的 softmax。
+  \item 依 3.4 節的高溫近似，如果不乘 $T^2$，把溫度從 1 調到 4，蒸餾 loss 的梯度大約變成原來的幾分之一？lab 第 3 題實測的比例是多少？為什麼不完全吻合？
+  \item 為什麼 \code{F.kl\_div} 的 \code{input} 要給對數機率？如果改成 \code{F.kl\_div(老師的對數機率, 學生的機率)}，算出的是什麼？如果只是把兩個參數直接對調呢？
+  \item 老師用 Qwen 的 tokenizer（15 萬字）、學生用 MiniMind 的（6400 字），能做白盒蒸餾嗎？為什麼？可以改做什麼？
+  \item 為什麼蒸餾只在回答的位置算 loss？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Hinton, Vinyals, Dean, \emph{Distilling the Knowledge in a Neural Network}, 2015.
+  \item Buciluă, Caruana, Niculescu-Mizil, \emph{Model Compression}, 2006；Ba \& Caruana, \emph{Do Deep Nets Really Need to be Deep?}, 2014.
+  \item Sanh et al., \emph{DistilBERT}, 2019.
+  \item Kim \& Rush, \emph{Sequence-Level Knowledge Distillation}, 2016.
+  \item Gu et al., \emph{MiniLLM: Knowledge Distillation of Large Language Models}, 2023；Agarwal et al., \emph{On-Policy Distillation of Language Models}（GKD）, 2024.
+\end{itemize}
+
+\end{document}

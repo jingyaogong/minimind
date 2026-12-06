@@ -1,0 +1,450 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+\renewcommand{\lecturechapter}{第 4 章 進階訓練}
+
+\begin{document}
+\makelecturetitle{15}{強化學習：PPO 與 GRPO}{讓模型自己嘗試、從分數學習：策略梯度、優勢、裁剪與組內比較}{10–12 小時}
+
+\begin{goals}
+  \item 說得出 SFT、DPO 之後為什麼還需要強化學習，以及「可驗證的獎勵」為什麼重要
+  \item 用強化學習的語言描述語言模型：狀態、動作、策略、獎勵、回合
+  \item \textbf{推導策略梯度}（log-derivative trick），證明減掉 baseline 不會改變期望，並用例子看到它能大幅降低變異數
+  \item 理解價值函數、優勢、TD 誤差與 GAE，能手算一個小例子
+  \item 理解重要性取樣、TRPO 的信賴區域、PPO 的裁剪，以及 KL 懲罰與 k3 估計式
+  \item 理解 GRPO 怎麼用「組內比較」取代價值模型，以及 DAPO、GSPO、CISPO 等改進
+  \item 認識 reward hacking，並逐行對照 \code{train\_grpo.py} 與 \code{train\_ppo.py}
+\end{goals}
+
+\textbf{先修}：第 11 課（SFT 的極限）、第 13 課（KL 散度）、第 14 課（RLHF、獎勵模型、參考模型、$\beta$）、第 6 課（取樣與溫度、KV cache）、第 5 課（機率的鏈鎖律）。
+
+\section{問題：為什麼還要強化學習}
+
+\subsection{SFT 與 DPO 的天花板}
+第 11 課說過：SFT 是\textbf{模仿}示範者，很難超越示範者。第 14 課的 DPO 學的是\textbf{固定}的偏好資料：資料裡的回答是別人（或別的模型）寫的，模型自己從來沒有「試試看、看結果」。
+
+想讓模型\textbf{自己找到更好的解法}，就要讓它自己生成、拿到分數、從分數學習。這就是\textbf{強化學習}（reinforcement learning，RL）。
+
+\subsection{可驗證的獎勵}
+很多任務的「好壞」很難說清楚，但有一類任務的答案可以\textbf{自動檢查}：數學題的答案對不對、程式能不能通過測試。用這種規則當獎勵，叫 RLVR（RL with Verifiable Rewards）。好處是不需要人工標註，也沒有「獎勵模型本身判斷錯」的問題；但規則寫得不周全時，一樣會被鑽漏洞（第 7 節）。
+
+\begin{histbox}[推理模型與強化學習]
+DeepSeek-R1（2025）的實驗很有代表性：他們的 R1-Zero 直接從預訓練模型出發，\textbf{不做 SFT}，只用「答案對不對」與「格式對不對」當獎勵做強化學習。模型自己學會了寫越來越長的思考過程、回頭檢查、換方法再試——這些行為沒有人示範過，是從「答對有分」的訊號中\textbf{自己長出來}的。這讓強化學習成為訓練推理能力的主要方法。他們用的演算法是 GRPO（第 6 節）。
+\end{histbox}
+
+\section{用強化學習的語言描述語言模型}
+
+\subsection{基本概念}
+強化學習研究一個\textbf{代理人}（agent）在\textbf{環境}（environment）中行動：看到\textbf{狀態}（state）、選一個\textbf{動作}（action）、環境回饋\textbf{獎勵}（reward）、進入下一個狀態。代理人選動作的規則叫\textbf{策略}（policy），通常是一個機率分布 $\pi(a\mid s)$。從開始到結束的一整串叫一個\textbf{回合}（episode）或軌跡。目標是讓一整個回合的\textbf{總獎勵}（叫回報，return）的期望值最大。
+
+比喻：訓練小狗。小狗（代理人）看到你的手勢（狀態），做一個動作，做對了給零食（獎勵）。一開始它亂試，慢慢地，會得到零食的動作被做得越來越多。
+
+\subsection{對應到語言模型}
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,b/.style={draw,rounded corners=2pt,minimum height=8mm,minimum width=2.6cm,align=center}]
+  \node[b,fill=accent!15] (a) at (0,0) {代理人（策略）\\語言模型};
+  \node[b,fill=mmbg] (e) at (6,0) {環境\\題目 + 打分規則};
+  \draw[-{Stealth},thick] (a.north east) to[bend left=20] node[above]{動作：下一個 token} (e.north west);
+  \draw[-{Stealth},thick] (e.south west) to[bend left=20] node[below,align=center]{新狀態：把 token 接到後面\\獎勵：寫完才打分} (a.south east);
+\end{tikzpicture}
+\end{center}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+強化學習 & 語言模型 \\
+\midrule
+策略 $\pi_\theta$ & 語言模型本身 \\
+狀態 $s_t$ & 問題 $x$ + 目前已經生成的回答 $y_{<t}$ \\
+動作 $a_t$ & 下一個 token $y_t$（從 6400 個 token 裡選一個） \\
+環境 & 題目與打分規則；下一個狀態就是把選中的 token 接到後面（沒有隨機性） \\
+$\pi_\theta(a_t\mid s_t)$ & $\pi_\theta(y_t\mid x,y_{<t})$，模型輸出的機率 \\
+回合 & 生成一整段回答，直到結束符號 \\
+獎勵 & 通常只在\textbf{最後}給一次：整段回答的分數 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+「獎勵只在最後給」叫\textbf{稀疏獎勵}：寫了 500 個字，最後才知道 0 分或 1 分，卻不知道是哪個字寫錯了。這叫\textbf{功勞分配}（credit assignment）問題，是第 4 節的主題。
+
+目標寫成：
+\[
+J(\theta)=\mathbb{E}_{x}\ \mathbb{E}_{y\sim\pi_\theta(\cdot\mid x)}\big[R(x,y)\big]
+\]
+從題庫抽題目 $x$，模型自己寫回答 $y$，得到分數 $R$，平均起來越高越好。
+
+\section{策略梯度}
+
+\subsection{困難：取樣不能微分}
+$J$ 裡面有「從 $\pi_\theta$ 取樣」這個動作。抽出來的是一個個離散的字，不能對 $\theta$ 微分；分數 $R$ 也可能來自一個規則（答案對不對），根本不可微。怎麼求 $\nabla_\theta J$？
+
+\begin{derivbox}[策略梯度定理（log-derivative trick）]
+把期望寫成加總（$x$ 固定，省略不寫）：$J(\theta)=\sum_y\pi_\theta(y)R(y)$。$R(y)$ 跟 $\theta$ 無關，所以
+\[
+\nabla_\theta J=\sum_yR(y)\,\nabla_\theta\pi_\theta(y)
+\]
+關鍵技巧：$\nabla\pi=\pi\cdot\frac{\nabla\pi}{\pi}=\pi\,\nabla\log\pi$（對數的微分）。代入：
+\[
+\nabla_\theta J=\sum_y\pi_\theta(y)\,R(y)\,\nabla_\theta\log\pi_\theta(y)=\mathbb{E}_{y\sim\pi_\theta}\big[R(y)\,\nabla_\theta\log\pi_\theta(y)\big]
+\]
+又變回一個期望！所以可以\textbf{取樣}來估計：抽幾個回答，各自算 $R\cdot\nabla\log\pi$，平均。$R$ 只是一個數字，不需要可微。這就是 REINFORCE 演算法（Williams, 1992）。
+
+再用第 5 課機率的鏈鎖律（整句的機率 = 各個 token 的機率相乘，取 log 之後乘法變加法）$\log\pi_\theta(y\mid x)=\sum_t\log\pi_\theta(y_t\mid x,y_{<t})$：梯度就是「整段回答的分數 × 每個 token 的 $\nabla\log\pi$」的總和。
+\end{derivbox}
+
+\textbf{直覺}：$-R\log\pi_\theta(y)$ 就是「以 $R$ 加權的 SFT loss」（第 11 課）——拿模型\textbf{自己寫的}回答當訓練資料，分數高的就多學（提高它的機率），分數為負的就反著學（降低機率）。
+
+\textbf{手算}：只有兩種回答，$\pi(a)=0.3$、得 1 分；$\pi(b)=0.7$、得 0 分；$J=0.3$。這個玩具模型沒有輸入，參數就是兩個 logits，$\theta=(z_a,z_b)$，$\pi=\mathrm{softmax}(z)$。由第 5 課的 $\partial p_i/\partial z_j=p_i(\delta_{ij}-p_j)$，除以 $p_i$ 得 $\partial\log p_i/\partial z_j=\delta_{ij}-p_j$，所以 $\partial\log\pi(a)/\partial z_a=1-\pi(a)=0.7$、$\partial\log\pi(b)/\partial z_a=-\pi(a)=-0.3$：
+\[
+\frac{\partial J}{\partial z_a}=0.3\times1\times0.7+0.7\times0\times(-0.3)=0.21
+\]
+正數：提高 $z_a$ 會讓分數變高，跟直覺一致。交叉驗證：$J=\pi(a)$，直接微分得 $\pi(a)(1-\pi(a))=0.21$，兩種算法一致。
+
+\subsection{Baseline：減掉一個基準}
+實際訓練時，我們抽一個回答 $y$，算一個數 $g=R(y)\cdot\partial\log\pi(y)/\partial z_a$。$g$ 是隨機的（看抽到誰），它的期望才是真正的梯度。REINFORCE 的問題是 $g$ 的\textbf{變異數很大}：同一個題目抽兩次，估計可能差很多，訓練很不穩。一個簡單又有效的技巧：把 $R$ 換成 $R-b$，$b$ 是一個不依賴於回答 $y$ 的「基準」。
+
+\begin{derivbox}[減掉 baseline 不改變期望]
+只要證明 $\mathbb{E}_{y\sim\pi}\big[b\,\nabla\log\pi(y)\big]=0$：
+\[
+\sum_y\pi(y)\,b\,\nabla\log\pi(y)=b\sum_y\nabla\pi(y)=b\,\nabla\underbrace{\sum_y\pi(y)}_{=1}=b\cdot0=0
+\]
+所以 $\mathbb{E}[(R-b)\nabla\log\pi]=\mathbb{E}[R\,\nabla\log\pi]$：期望不變（無偏），但每一次估計的大小變了。
+\end{derivbox}
+
+\textbf{手算}（lab 第 1 題會用 5 台吃角子老虎機模擬同一件事）：把上例的分數改成 $R(a)=11$、$R(b)=10$（全部都是正的，只差 1 分）。期望梯度一樣是 $0.3\times(11\times0.7)+0.7\times(10\times(-0.3))=2.31-2.1=0.21$。但\textbf{每次抽樣}的估計 $g$：抽到 $a$ 時是 $7.7$，抽到 $b$ 時是 $-3$——跳來跳去。變異數 $=\mathbb{E}[g^2]-(\mathbb{E}g)^2=0.3\times7.7^2+0.7\times3^2-0.21^2\approx24$。
+
+減掉 $b=$ 平均分數 $=0.3\times11+0.7\times10=10.3$：抽到 $a$ 是 $0.7\times0.7=0.49$，抽到 $b$ 是 $(-0.3)\times(-0.3)=0.09$。期望仍是 $0.21$，變異數 $=0.3\times0.49^2+0.7\times0.09^2-0.21^2\approx0.034$，小了 700 倍。（baseline 要選得好才會降低變異數；選得太差也可能反而變大。）
+
+直覺：如果每個回答都得正分，沒有 baseline 時模型會「全部都提高」，只是提高的幅度不同；減掉平均之後，變成「比平均好的提高、比平均差的降低」，訊號清楚多了。$R-b$ 叫做\textbf{優勢}（advantage）：這個回答比「平常」好多少。
+
+\section{價值函數與 GAE}
+
+\subsection{價值函數}
+最好的 baseline 是什麼？大致是「在這個狀態下，平均能拿幾分」。這叫\textbf{價值函數}：
+\[
+V(s_t)=\mathbb{E}\big[\text{從狀態 }s_t\text{ 開始，之後能拿到的總獎勵}\big]
+\]
+（期望是指「照目前的策略繼續寫下去」。）它跟狀態有關，所以每個 token 位置可以有\textbf{不同}的基準：寫到一半已經走錯方向時，$V$ 會變低。後面的 PPO 演算法會另外訓練一個模型（叫 \textbf{critic}，評論家；生成回答的模型叫 actor，演員）來估計 $V$。
+
+\subsection{TD 誤差：每一步的「驚喜」}
+走了一步（生成一個 token）之後，對「最後能拿幾分」的估計從 $V(s_t)$ 變成 $r_t+\gamma V(s_{t+1})$（這一步的獎勵 + 之後的估計；$\gamma$ 是折扣因子，越遠的獎勵打越多折扣，MiniMind 用 $\gamma=1$ 不打折）。兩者的差
+\[
+\delta_t=r_t+\gamma V(s_{t+1})-V(s_t)
+\]
+叫 \textbf{TD 誤差}（temporal difference）：這一步讓情況比預期好了多少。它就是「這個 token 的功勞」的一種估計。
+
+\subsection{GAE：在偏差與變異數之間取捨}
+（「無偏」是平均起來剛好等於真值；「偏差」是平均起來系統性地偏向一邊。）只看一步的 $\delta_t$：變異數小，但很依賴 $V$ 估得準不準（偏差大）。看到最後的「實際總獎勵 $-V(s_t)$」：不依賴 $V$ 的準確度（無偏），但要等很多步、變異數大。Schulman 等人（2015）的 \textbf{GAE}（Generalized Advantage Estimation）用一個參數 $\lambda$ 把兩者混合：
+\[
+\hat A_t=\delta_t+(\gamma\lambda)\delta_{t+1}+(\gamma\lambda)^2\delta_{t+2}+\cdots=\delta_t+\gamma\lambda\,\hat A_{t+1}
+\]
+（右邊的遞迴式：把 $\hat A_{t+1}$ 的定義代進去就是左邊的級數。）$\lambda=0$ 只看一步；$\lambda=1$ 時（$\gamma=1$）各項相加，中間的 $V$ 全部抵消，例如三步：$\delta_0+\delta_1+\delta_2=(r_0+V_1-V_0)+(r_1+V_2-V_1)+(r_2+0-V_2)=r_0+r_1+r_2-V_0$，剛好等於「實際總獎勵 $-V(s_0)$」。實作上用遞迴式，從最後一個 token 往前算。
+
+\textbf{手算}：回答有 3 個 token，獎勵只在最後一個：$r=(0,0,1)$；critic 估計 $V=(0.5,0.6,0.8)$，結束之後 $V=0$；$\gamma=1$、$\lambda=0.95$。
+\[
+\delta_2=1+0-0.8=0.2,\quad \delta_1=0+0.8-0.6=0.2,\quad \delta_0=0+0.6-0.5=0.1
+\]
+\[
+\hat A_2=0.2,\quad \hat A_1=0.2+0.95\times0.2=0.39,\quad \hat A_0=0.1+0.95\times0.39\approx0.47
+\]
+（如果 $\lambda=1$：$\hat A_0=0.1+0.2+0.2=0.5=1-V(s_0)$。）critic 的訓練目標：這裡的 $V$ 是生成當下 critic 的\textbf{舊}估計（固定的數），$\hat A_t+V_{\text{舊}}(s_t)$ 是對「實際能拿多少分」更好的估計（程式裡叫 return；例如位置 0 是 $0.47+0.5=0.97$），訓練中的新 $V$ 去逼近它。
+
+\section{PPO：重複使用樣本，但不要走太遠}
+
+\subsection{重要性取樣：用舊樣本估計新策略}
+生成回答很貴。我們希望一批樣本能拿來\textbf{更新好幾次}。但第一次更新之後，模型變了，樣本卻是\textbf{舊模型}$\pi_{\text{old}}$ 生成的。修正的方法是\textbf{重要性取樣}：
+\[
+\mathbb{E}_{y\sim\pi_\theta}\big[f(y)\big]=\sum_y\pi_\theta(y)f(y)=\sum_y\pi_{\text{old}}(y)\frac{\pi_\theta(y)}{\pi_{\text{old}}(y)}f(y)=\mathbb{E}_{y\sim\pi_{\text{old}}}\big[\rho\,f(y)\big],\qquad\rho=\frac{\pi_\theta(y)}{\pi_{\text{old}}(y)}
+\]
+用舊樣本，乘上\textbf{機率比} $\rho$ 修正就好。實作上用\textbf{每個 token} 的機率比 $\rho_t=\pi_\theta(y_t\mid\cdot)/\pi_{\text{old}}(y_t\mid\cdot)$ 近似（整段的 $\rho$ 是所有 $\rho_t$ 的乘積，會非常不穩；6.2 節的 GSPO 會回到整段的版本），最大化的目標變成 $\rho_t\hat A_t$。
+
+\textbf{它還是策略梯度}：因為 $\nabla\rho_t=\rho_t\nabla\log\pi_\theta(y_t\mid\cdot)$（對數的微分），在 $\theta=\theta_{\text{old}}$（$\rho_t=1$）時，$\nabla(\rho_t\hat A_t)=\hat A_t\nabla\log\pi_\theta(y_t\mid\cdot)$——正是第 3 節的 REINFORCE 加 baseline。之後模型變了，$\rho_t$ 負責修正。
+
+\textbf{用語}：樣本由「正在訓練的模型」生成，叫 \textbf{on-policy}；由別的（例如較舊的）模型生成，叫 \textbf{off-policy}。第 14 課的 DPO 用的是固定資料，是 off-policy；PPO 重複使用稍舊的樣本，可以說是「接近 on-policy」。
+
+\subsection{問題：$\rho$ 太大或太小就不準}
+$\pi_\theta$ 離 $\pi_{\text{old}}$ 越遠，$\rho$ 可能極大或極小，估計的變異數爆炸；而且在舊樣本上一路最佳化，模型可能一步走得太遠、整個壞掉。Schulman 等人的 \textbf{TRPO}（2015）加一個限制：每次更新後新舊策略的 KL 不能超過一個門檻（只在「信得過」的小範圍內更新，叫信賴區域）。效果好，但需要用到二次導數，計算很貴、實作很複雜。
+
+\subsection{PPO 的裁剪}
+Schulman 等人（2017）的 \textbf{PPO}（Proximal Policy Optimization）用一個簡單的技巧達到類似的效果：
+\[
+L^{\text{clip}}=\min\Big(\rho_t\hat A_t,\ \ \mathrm{clip}(\rho_t,\,1-\epsilon,\,1+\epsilon)\,\hat A_t\Big)\qquad(\text{最大化；常用 }\epsilon=0.2)
+\]
+$\mathrm{clip}(x,a,b)$ 是把 $x$ 夾在 $[a,b]$ 之間。$\rho$ 被夾住時，裁剪項是常數，對 $\theta$ 的導數是 0。
+\textbf{手算}（$\epsilon=0.2$）：
+\begin{center}\small
+\begin{tabular}{cccccl}
+\toprule
+$\hat A$ & $\rho$ & $\rho\hat A$ & 裁剪後 & 取 min & 意思 \\
+\midrule
+$+2$ & 1.5 & 3.0 & $1.2\times2=2.4$ & 2.4（裁剪項） & 已經提高夠多了，不再推（梯度 0） \\
+$+2$ & 0.7 & 1.4 & $0.8\times2=1.6$ & 1.4（原項） & 這個好回答的機率反而降了，照常推回去 \\
+$-2$ & 0.7 & $-1.4$ & $0.8\times(-2)=-1.6$ & $-1.6$（裁剪項） & 已經壓低夠多了，不再推 \\
+$-2$ & 1.5 & $-3.0$ & $1.2\times(-2)=-2.4$ & $-3.0$（原項） & 壞回答的機率反而升了，照常壓 \\
+\bottomrule
+\end{tabular}
+\end{center}
+規則：\textbf{往好的方向已經走超過 $\epsilon$，就停；往壞的方向走錯了，照常修正}。取 min 就是取兩者中比較悲觀的那個。
+
+\begin{center}
+\begin{tikzpicture}[font=\footnotesize\sffamily,x=1.6cm,y=0.9cm]
+  \begin{scope}
+  \draw[->] (0,0) -- (2.2,0) node[right]{$\rho$}; \draw[->] (0,0) -- (0,2) node[above]{$L^{\text{clip}}$};
+  \draw[thick,accent] (0,0) -- (1.2,1.2) -- (2.1,1.2);
+  \draw[dashed,gray] (1.2,0) node[below]{$1+\epsilon$} -- (1.2,1.2); 
+  \node at (1,-0.9) {$\hat A>0$：超過 $1+\epsilon$ 就平了};
+  \end{scope}
+  \begin{scope}[xshift=5.6cm,yshift=0.6cm]
+  \draw[->] (0,0) -- (2.2,0) node[right]{$\rho$}; \draw[->] (0,-2) -- (0,0.6) node[above]{$L^{\text{clip}}$};
+  \draw[thick,accent] (0,-0.8) -- (0.8,-0.8) -- (2.1,-2.1);
+  \draw[dashed,gray] (0.8,0) node[above]{$1-\epsilon$} -- (0.8,-0.8);
+  \node at (1,-2.6) {$\hat A<0$：低於 $1-\epsilon$ 就平了};
+  \end{scope}
+\end{tikzpicture}
+\end{center}
+
+\subsection{完整的 PPO（用在語言模型上）}
+\begin{enumerate}
+  \item 用目前的模型生成一批回答，記下每個 token 的 $\log\pi_{\text{old}}$。
+  \item 打分數；critic 估計每個位置的 $V$；用 GAE 算出每個 token 的優勢 $\hat A_t$。
+  \item 在這批資料上更新好幾輪：actor 最大化 $L^{\text{clip}}$，critic 讓 $V$ 接近 return。
+  \item 加上跟參考模型的 KL 懲罰（第 14 課：拴住模型、防止 reward hacking）。經典的 PPO-RLHF（InstructGPT）把 KL 加進每個 token 的獎勵；MiniMind 的 PPO 和 GRPO 都直接加在 loss 裡。
+\end{enumerate}
+要同時放 actor、critic、參考模型、獎勵模型四個模型（第 14 課 2.2 節）。
+
+\subsection{KL 懲罰與 k3 估計式}
+整段回答層級的 KL 要對所有可能的回答加總，算不出來；逐 token 精確計算則要保留兩個模型完整的 6400 維分布，也很貴。所以只用「實際抽到的那個 token」來估計。設 $u=\pi_{\text{ref}}(y_t)/\pi_\theta(y_t)$（取樣自 $\pi_\theta$；這裡用 $u$，避免跟獎勵 $r$ 撞名）。最直接的估計是 $-\log u$（Schulman 的部落格稱為 k1），但它可能是負的；另一個是 $\frac12(\log u)^2$（k2，8.5 節 PPO 的早停就用它）；常用的是 k3：
+\[
+k_3=u-1-\log u
+\]
+
+\begin{derivbox}[k3 的性質]
+\textbf{(1) 永遠 $\ge0$。}$\log u\le u-1$（第 13 課的不等式），所以 $u-1-\log u\ge0$。單個樣本就不會出現負的 KL，比 k1 穩定。
+
+\textbf{(2) 期望值正好是 $\mathrm{KL}(\pi_\theta\|\pi_{\text{ref}})$。}從 $\pi_\theta$ 取樣：$\mathbb{E}[u]=\sum_y\pi_\theta(y)\frac{\pi_{\text{ref}}(y)}{\pi_\theta(y)}=\sum_y\pi_{\text{ref}}(y)=1$，所以
+\[
+\mathbb{E}[k_3]=1-1-\mathbb{E}[\log u]=\mathbb{E}_{\pi_\theta}\Big[\log\frac{\pi_\theta}{\pi_{\text{ref}}}\Big]=\mathrm{KL}(\pi_\theta\|\pi_{\text{ref}})
+\]
+\textbf{手算}：$u=0.8$，$k_3=0.8-1-\ln0.8\approx0.023$。
+
+\textbf{(3)（選讀）當作 loss 時的梯度方向。}實作上把 $k_3$ 直接加進 loss、對 $\log\pi_\theta$ 微分（不考慮「樣本也會隨 $\theta$ 改變」）。$\partial k_3/\partial\log\pi_\theta=1-u$，期望梯度是 $\mathbb{E}_{\pi_\theta}[(1-u)\nabla\log\pi_\theta]=-\sum_y\pi_{\text{ref}}\nabla\log\pi_\theta$，這其實是 $\mathrm{KL}(\pi_{\text{ref}}\|\pi_\theta)$ 的梯度。所以 k3 的\textbf{值}估計的是一個方向的 KL，\textbf{梯度}推的是另一個方向。兩者在 $\pi_\theta$ 接近 $\pi_{\text{ref}}$ 時差不多，實務上效果都不錯。
+\end{derivbox}
+
+\section{GRPO：用組內比較取代 critic}
+
+\subsection{想法}
+PPO 的 critic 跟 actor 一樣大，又要另外訓練，很貴；而且獎勵只在最後時，要準確估計每個 token 的 $V$ 很難。Shao 等人（2024，DeepSeekMath）提出 \textbf{GRPO}（Group Relative Policy Optimization）：
+\begin{enumerate}
+  \item 同一個題目，生成 $G$ 個回答（一組）。
+  \item 各自打分 $R_1,\dots,R_G$。
+  \item 用\textbf{組內的平均}當 baseline，再除以組內標準差：
+  \[
+  \hat A_i=\frac{R_i-\mathrm{mean}(R_1,\dots,R_G)}{\mathrm{std}(R_1,\dots,R_G)}
+  \]
+  這個優勢給這個回答的\textbf{每一個} token。
+  \item 用 PPO 的裁剪目標更新，KL 懲罰直接加在 loss 裡（而不是加進獎勵）。
+\end{enumerate}
+直覺：不需要 critic 告訴你「平常能拿幾分」——同一題多寫幾次，大家的平均就是基準。比平均好的回答被強化，比平均差的被抑制。
+
+\textbf{手算}：$G=6$，獎勵 $(1,0,0,1,1,0)$：平均 0.5、標準差 0.5（除以 $G$，不是 $G-1$，跟程式一致），優勢是 $(+1,-1,-1,+1,+1,-1)$。
+
+\textbf{跟「baseline 不能依賴 $y$」矛盾嗎？}組內平均包含了 $R_i$ 自己。推一下：$R_i-\mathrm{mean}=\frac{G-1}{G}(R_i-\mathrm{mean}_{-i})$，$\mathrm{mean}_{-i}$ 是「不含自己的平均」——它不依賴 $y_i$，是合法的 baseline。所以只是整體縮小 $\frac{G-1}{G}$ 倍，方向不變。真正會帶來偏差的是除以標準差（下一節的 Dr.~GRPO）。
+
+\textbf{退化的組}：6 個回答全部得 1 分（題目太簡單）或全部得 0 分（太難），優勢全部是 0——這組題目\textbf{完全沒有學習訊號}。所以題目的難度要適中，太簡單或太難的題目都是浪費。
+
+\subsection{後續的改進}
+\begin{itemize}
+  \item \textbf{Dr. GRPO}（Liu 等, 2025）：指出兩個偏差。一是 loss 先對每個回答的長度取平均：兩個錯誤回答（優勢 $-1$），長度 2 和 10，每個 token 分別被罰 $0.5$ 和 $0.1$——長的錯誤回答受罰較輕，模型會傾向寫長。二是除以標準差：幾乎全對或全錯的題目，標準差很小，權重被放大。建議拿掉這些正規化。
+  \item \textbf{DAPO}（ByteDance, 2025）：裁剪的上界放寬（clip-higher，讓低機率的好 token 能被大幅提高，維持\textbf{探索}——繼續嘗試不常見的寫法，而不是很快只會一種）、動態取樣（丟掉優勢全為 0 的組）、改成以 token 為單位平均 loss、處理過長回答的獎勵。
+  \item \textbf{GSPO}（Qwen, 2025）：機率比改在整段回答的層級計算（而不是每個 token；細節略），訓練 MoE 模型時更穩定。
+  \item \textbf{CISPO}（MiniMax-M1, 2025）：PPO 的裁剪會讓「機率比超出範圍、而且已朝優勢方向移動」的 token 梯度變成 0。有些關鍵的反思 token（例如「等等，我再檢查一下」）原本機率很低，一更新 $\rho$ 就很大，因此常被裁掉、學不到。CISPO 改成裁剪\textbf{重要性權重本身}並停止它的梯度：
+  \[
+  L^{\text{CISPO}}=\mathrm{sg}\big(\min(\rho_t,\ \rho_{\max})\big)\,\hat A_t\,\log\pi_\theta(y_t)
+  \]
+  （$\mathrm{sg}$ 是 stop-gradient，第 9 課。）比較梯度：沒被裁剪時，它的梯度 $\rho_t\hat A_t\nabla\log\pi_\theta$ 跟 PPO 的 $\nabla(\rho_t\hat A_t)=\rho_t\hat A_t\nabla\log\pi_\theta$ 完全相同；被裁剪時，PPO 的梯度變 0，CISPO 只把權重壓在上限 $\rho_{\max}$，方向照樣保留。（論文把上限寫成 $1+\epsilon_{\text{high}}$；MiniMind 的參數 \code{epsilon\_high=5} 直接就是上限 $\rho_{\max}$，跟 PPO 的 $\epsilon=0.2$「離 1 多遠」意思不同。）MiniMind 預設用 CISPO。
+\end{itemize}
+
+\section{獎勵從哪裡來}
+
+\subsection{三種獎勵}
+\begin{itemize}
+  \item \textbf{獎勵模型}：第 14 課的評分員。什麼任務都能評，但它自己也會出錯、會被鑽漏洞。
+  \item \textbf{可驗證的規則}：答案對不對、程式能不能跑、格式對不對。準確，但只適用於部分任務。
+  \item \textbf{規則化的偏好}：例如長度在合理範圍、沒有大量重複。MiniMind 用了好幾條（8.4 節）。
+\end{itemize}
+
+\subsection{Reward hacking}
+\textbf{一句話}：模型會找到「拿高分」的捷徑，而那個捷徑不是你真正想要的。
+
+強化學習只看分數，而分數是人設計的、一定不完美。模型會非常有效率地找到任何漏洞：獎勵模型偏好長回答，它就寫得又臭又長；長度獎勵只看字數，它就重複同一句話；格式獎勵只看有沒有 \code{</think>}，它就寫一個空的思考。Gao、Schulman、Hilton（2022）的實驗量化了這件事：他們用一個很大的「黃金」獎勵模型代表真實偏好，對一個較小的獎勵模型最佳化得越用力，小獎勵模型的分數一直上升，但黃金模型的分數先升後降。
+
+對策：KL 懲罰把模型拴在參考模型附近（第 14 課）；獎勵設計多層、互相制衡（MiniMind 的重複懲罰就是在防「重複刷字數」）；盡量用可驗證的獎勵；訓練中\textbf{一定要看生成的樣本}，不能只看分數。
+
+\begin{icbox}[reward hacking ≈ 只為了過 testbench 而寫的電路]
+如果驗證只看幾個固定的測試向量，設計者可以寫出「剛好通過這幾筆、其他情況全錯」的電路。測試全過，晶片卻是壞的。強化學習的模型就是一個極有效率、但不懂你真正意圖的設計者：你的獎勵（testbench）有多少漏洞，它就會鑽多少。
+\end{icbox}
+
+\section{對照 MiniMind 程式碼}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 程式碼怎麼做 \\
+\midrule
+生成一組回答（rollout：生成一批回答的過程） & \code{train\_grpo.py} 74–88 & 每題 6 個、溫度 0.8 \\
+獎勵 & \code{train\_grpo.py} 31–62 & 規則 + 獎勵模型 \\
+$\log\pi_\theta$、$\log\pi_{\text{ref}}$（每個 token） & \code{train\_grpo.py} 95、98 & \\
+組內優勢 & \code{train\_grpo.py} 115–118 & \\
+只算到結束符號為止 & \code{train\_grpo.py} 120–124 & \\
+k3 KL & \code{train\_grpo.py} 126–127 & \\
+機率比 $\rho$ & \code{train\_grpo.py} 128 & \\
+CISPO／GRPO 裁剪 & \code{train\_grpo.py} 129–136 & \\
+loss 的平均方式 & \code{train\_grpo.py} 137 & 先對每個回答的 token 平均，再對回答平均 \\
+critic（價值模型） & \code{train\_ppo.py} 30–42 & 語言模型 + 一個輸出 1 個數的頭 \\
+GAE & \code{train\_ppo.py} 130–141 & 從最後一個 token 往前遞迴 \\
+PPO 的多輪更新、裁剪、價值 loss & \code{train\_ppo.py} 156–216 & \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{GRPO：生成與機率（\code{train\_grpo.py} 第 65–98 行）}
+\begin{itemize}
+  \item 第 74–80 行：\code{rollout} 讓每個題目生成 \code{num\_generations}（預設 6，第 213 行）個回答，溫度 0.8（第 6 課：抽樣才會有多樣性；如果每次都選最大的，6 個回答一模一樣，組內就沒有比較）。同時記下生成時每個 token 的 $\log\pi_{\text{old}}$（第 84 行）。
+  \item 第 90 行：打分數（8.4 節）。
+  \item 第 95 行：目前模型 $\pi_\theta$ 對回答每個 token 的 $\log\pi_\theta(y_t\mid\cdot)$：\code{log\_softmax} 後用 \code{gather} 取出實際的那個字（第 14 課 5.2 節同一招），再用第二個 \code{gather} 只取回答部分的位置（\code{logp\_pos}）。
+  \item 第 98 行：參考模型的 $\log\pi_{\text{ref}}$，在 \code{no\_grad} 下算。
+\end{itemize}
+
+\subsection{GRPO：優勢、KL、loss（第 115–137 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=115]{python}
+        grouped_rewards = rewards.view(-1, args.num_generations)  # [B, num_gen]
+        mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)  # [B*num_gen]
+        std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)  # [B*num_gen]
+        advantages = (rewards - mean_r) / (std_r + 1e-4)  # [B*num_gen]
+\end{minted}
+第 115 行把獎勵排成「每題一列、每列 6 個」；第 116–118 行就是 6.1 節的 $(R_i-\mathrm{mean})/\mathrm{std}$。\code{+1e-4} 避免退化的組除以 0——那時分子也是 0，優勢就是 0。
+
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=126]{python}
+        kl_div = ref_per_token_logps - per_token_logps
+        per_token_kl = torch.exp(kl_div) - kl_div - 1  # [B*num_gen, R]
+        ratio = torch.exp(per_token_logps - old_per_token_logps)  # [B*num_gen, R]
+        if args.loss_type == "cispo":
+            clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
+            per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
+        else:
+            clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
+            per_token_loss1 = ratio * advantages.unsqueeze(1)
+            per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
+            per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
+        policy_loss = ((per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1).clamp(min=1)).mean()
+\end{minted}
+\begin{itemize}
+  \item 第 126–127 行：\code{kl\_div} 是 $\log r=\log\pi_{\text{ref}}-\log\pi_\theta$，\code{exp(kl\_div) - kl\_div - 1} 就是 $k_3=r-1-\log r$（5.5 節）。
+  \item 第 128 行：$\rho=\exp(\log\pi_\theta-\log\pi_{\text{old}})$。
+  \item 第 130–131 行（CISPO，預設）：\code{clamp(ratio, max=epsilon\_high).detach()} 是 $\mathrm{sg}(\min(\rho,\epsilon_{\text{high}}))$，乘上優勢與 $\log\pi_\theta$——6.2 節的式子；再加上 $\beta\cdot k_3$（$\beta=0.1$，第 214 行）。前面的負號：程式是最小化 loss，而我們要最大化目標。
+  \item 第 133–136 行（GRPO）：5.3 節的 $\min(\rho A,\mathrm{clip}(\rho)A)$，同樣加上 KL。
+  \item 第 137 行：每個回答先對自己的 token 取平均，再對所有回答取平均（Dr. GRPO 批評的長度正規化就是這一步）。
+\end{itemize}
+
+\begin{warnbox}[用 torch 引擎時，$\rho$ 永遠是 1]
+預設的 rollout 引擎（\code{--rollout\_engine torch}）用的就是\textbf{正在訓練的同一個模型}，而且舊的 $\log\pi_{\text{old}}$ 是在這一步 forward 之前、用同一組參數算的。所以 $\rho$ 在數值上等於 1：GRPO 的裁剪從不觸發；CISPO 的權重 $\mathrm{sg}(\min(1,5))=1$。此時兩者都退化成「組內 baseline 的 REINFORCE + KL 懲罰」：梯度是 $\hat A\,\nabla\log\pi_\theta$（再除以回答長度，第 137 行）。用 SGLang 引擎時，推理端的權重每隔 \code{save\_interval} 步才同步（第 187 行），而且兩個引擎的數值計算本來就不同，$\rho$ 會偏離 1，裁剪才有作用。
+
+還有一個細節：rollout 實際是用溫度 0.8，加上 \code{generate} 預設的 top-k=50、top-p=0.85（第 6 課）抽樣的；而 $\log\pi_{\text{old}}$、$\log\pi_\theta$ 都是用原始的分布（溫度 1、不截斷）算的。所以 $\rho=1$ 只代表「同一組參數」，抽樣的分布跟 $\pi_\theta$ 仍有落差，嚴格說不完全是 on-policy，k3 的無偏性也只是近似。
+\end{warnbox}
+
+\subsection{GRPO：只算到結束符號（第 120–124 行）}
+一批回答長短不一，短的後面會補 padding，而且模型生成結束符號之後的內容不該算。第 121–123 行找出每個回答第一個結束符號的位置，第 124 行做出 \code{completion\_mask}：只有「結束符號（含）之前」的 token 是 1。
+
+\subsection{獎勵（第 31–62 行）}
+\begin{itemize}
+  \item 第 48 行：回答長度在 20–800 字之間 $+0.5$，否則 $-0.5$。
+  \item 第 49–53 行：有思考過程時，思考長度在 20–300 字之間 $+1$、否則 $-0.5$；剛好一個 \code{</think>} $+0.25$、否則 $-0.25$。之後只拿思考\textbf{之後}的回答去給獎勵模型評分。
+  \item 第 54 行：重複懲罰 \code{rep\_penalty}（\code{trainer\_utils.py} 第 238 行）：計算 3 個字一組（3-gram）的重複比例，最多扣 0.5——防止模型用重複刷長度（7.2 節的 reward hacking）。
+  \item 第 56–60 行：獎勵模型（預設 InternLM2-1.8B-Reward，第 219 行）的分數，\code{trainer\_utils.py} 第 204 行把它限制在 $[-3,3]$。
+\end{itemize}
+
+\subsection{PPO（\code{train\_ppo.py}）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=30]{python}
+class CriticModel(MiniMindForCausalLM):
+    def __init__(self, params):
+        super().__init__(params)
+        # lm_head 不参与 forward，仅靠 tie_word_embeddings 与 embed_tokens 共享权重，解绑后 DDP 会报未使用参数
+        self.value_head = nn.Linear(params.hidden_size, 1)
+
+    def forward(self, input_ids=None, attention_mask=None, **kwargs):
+        # 使用基础模型获取隐藏状态
+        outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
+        hidden_states = self.model.norm(outputs[0])
+        # 使用value_head获取价值估计
+        values = self.value_head(hidden_states).squeeze(-1)
+        return values
+\end{minted}
+critic 就是一個 MiniMind，把輸出頭從「6400 個 token 的 logits」換成「1 個數字」：每個位置輸出 $V(s_t)$（4.1 節）。（第 33 行的註解是工程細節：\code{lm\_head} 雖然沒用到，但它跟 embedding 共享權重（第 4 課），所以不能拿掉，可以略過。）
+
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=130]{python}
+            token_rewards = torch.zeros_like(old_resp_logp)
+            last_idx = resp_lengths - 1  # [B]
+            token_rewards[torch.arange(B, device=args.device)[valid_resp], last_idx[valid_resp]] += rewards[valid_resp]  # 末尾加外部奖励
+
+            gen_len = old_resp_values.size(1); lastgaelam = torch.zeros(B, device=args.device); advs_rev = []
+            for t in reversed(range(gen_len)):
+                nv = old_resp_values[:, t + 1] if t < gen_len - 1 else 0.0
+                delta = token_rewards[:, t] + args.gamma * nv - old_resp_values[:, t]
+                lastgaelam = delta + args.gamma * args.lam * lastgaelam
+                advs_rev.append(lastgaelam)
+            advantages = torch.stack(advs_rev[::-1], dim=1)  # [B, R]
+            returns = advantages + old_resp_values  # [B, R]
+\end{minted}
+\begin{itemize}
+  \item 第 130–132 行：每個 token 的獎勵先設 0，只有最後一個 token 加上整段的分數——稀疏獎勵（2.2 節）。
+  \item 第 135–139 行：從最後往前，\code{delta} 是 $\delta_t=r_t+\gamma V(s_{t+1})-V(s_t)$，\code{lastgaelam} 是 $\hat A_t=\delta_t+\gamma\lambda\hat A_{t+1}$——4.3 節的遞迴式。$\gamma=1$、$\lambda=0.95$（第 324–325 行），正是 4.3 節手算的設定。
+  \item 第 141 行：return $=\hat A_t+V(s_t)$，critic 的訓練目標。
+  \item 第 143–145 行：優勢再正規化成平均 0、標準差 1，讓更新幅度穩定（也正是 Dr. GRPO 批評的那類做法）。
+\end{itemize}
+
+之後的更新（第 156–216 行）：
+\begin{itemize}
+  \item 第 156 行：同一批樣本更新 \code{ppo\_update\_iters}（預設 2，第 327 行）輪——5.1 節「重複使用樣本」。第一次 optimizer 更新之後 $\rho$ 就不再是 1，裁剪開始有作用。
+  \item 第 171、195 行：$\rho=\exp(\log\pi_\theta-\log\pi_{\text{old}})$。
+  \item 第 200–203 行：\code{torch.max(-A*ratio, -A*clamp(ratio))} 等於 $-\min(\rho A,\mathrm{clip}(\rho)A)$——5.3 節的裁剪目標（負號是因為要最小化）；再加上 \code{kl\_coef}（0.02）乘以 k3 懲罰（第 198–199 行）。
+  \item 第 204–207 行：critic 的 loss，$(V-\text{return})^2$，也做了類似的裁剪（\code{cliprange\_value}）。
+  \item 第 185–193 行：近似 KL（$\frac12(\log\rho)^2$ 的平均）超過 0.25 就提前停止這批樣本的更新——又一道「不要走太遠」的保險。
+  \item 第 216 行：總 loss = actor 的 loss $+0.5\times$ critic 的 loss（\code{vf\_coef}）。
+\end{itemize}
+
+\subsection{超參數}
+GRPO（\code{train\_grpo.py} 第 196–219 行）：學習率 $3\times10^{-7}$、每題 6 個回答、$\beta=0.1$、CISPO、$\epsilon_{\text{high}}=5$、從 \code{full\_sft} 開始。PPO（\code{train\_ppo.py} 第 305–329 行）：actor 學習率 $3\times10^{-7}$、critic $5\times10^{-7}$、$\epsilon=0.2$、KL 係數 0.02、$\gamma=1$、$\lambda=0.95$。學習率都非常小：強化學習的訊號很吵，一步走錯就可能讓模型崩壞。
+
+\section{實作}
+\code{lab.ipynb} 共 6 題：
+\begin{enumerate}
+  \item baseline 的作用：用 5 台吃角子老虎機，比較有無 baseline 時梯度估計的平均與變異數（3.2 節）。
+  \item 組內優勢與退化組（6.1 節、8.2 節）。
+  \item k3 KL 估計：驗證非負、期望等於 KL（5.5 節）。
+  \item GRPO 裁剪與 CISPO 的梯度：哪些 token 的梯度被裁成 0（5.3 節、6.2 節）。
+  \item 迷你 GRPO：比較密集獎勵與稀疏獎勵（稀疏時幾乎每一組都得 0 分、全是退化組，學不動）（2.2 節、6.1 節）。
+  \item MiniMind 的規則獎勵：手算幾個回答的分數（8.4 節）。
+\end{enumerate}
+
+\section{習題}
+\begin{enumerate}
+  \item 用自己的話解釋：為什麼「取樣」不能微分，策略梯度卻能估計梯度？
+  \item 3.1 節的例子，如果 $a$ 得 1 分、$b$ 得 $-1$ 分，$\partial J/\partial z_a$ 是多少？
+  \item 證明 baseline 不能依賴於被取樣的回答 $y$（提示：如果 $b=R(y)$，會發生什麼事？）。
+  \item 4.3 節的例子，如果 $\lambda=0$，三個位置的優勢各是多少？
+  \item PPO 裁剪表裡，$\hat A=+2$、$\rho=1.1$ 時，取 min 的是哪一項？梯度是否為 0？
+  \item 一組 6 個回答的獎勵是 $(3,3,3,3,3,2)$，算出 GRPO 的優勢。除以標準差有什麼副作用？
+  \item 為什麼 GRPO 的回答要用溫度 0.8 抽樣，而不是每次選機率最大的字？
+  \item 用 k3 的公式，$u=1.5$ 時估計值是多少？$u=1$ 呢？
+  \item MiniMind 的獎勵規則可能被怎樣鑽漏洞？設計一個能拿高分、卻沒有用的回答。
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Sutton \& Barto, \emph{Reinforcement Learning: An Introduction}（第 2 版）, 2018.——強化學習的經典教科書，可免費線上閱讀。
+  \item Williams, \emph{Simple Statistical Gradient-Following Algorithms for Connectionist Reinforcement Learning}（REINFORCE）, 1992.
+  \item Schulman et al., \emph{Trust Region Policy Optimization}, 2015；\emph{High-Dimensional Continuous Control Using Generalized Advantage Estimation}, 2015；\emph{Proximal Policy Optimization Algorithms}, 2017.
+  \item Shao et al., \emph{DeepSeekMath}（GRPO）, 2024；DeepSeek-AI, \emph{DeepSeek-R1}, 2025.
+  \item Liu et al., \emph{Understanding R1-Zero-Like Training: A Critical Perspective}（Dr. GRPO）, 2025；Yu et al., \emph{DAPO}, 2025；Zheng et al., \emph{GSPO}, 2025；MiniMax, \emph{MiniMax-M1}（CISPO）, 2025.
+  \item Gao, Schulman, Hilton, \emph{Scaling Laws for Reward Model Overoptimization}, 2022.
+  \item John Schulman，〈Approximating KL Divergence〉部落格文章, 2020.——k1／k2／k3 估計式。
+\end{itemize}
+
+\end{document}

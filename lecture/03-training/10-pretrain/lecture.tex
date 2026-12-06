@@ -1,0 +1,513 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+\renewcommand{\lecturechapter}{第 3 章 訓練}
+
+\begin{document}
+\makelecturetitle{10}{預訓練}{資料、scaling law、混合精度、多卡訓練與成本估算}{8–10 小時}
+
+\begin{goals}
+  \item 說得出為什麼「在大量文字上猜下一個字」能讓模型學到語言與知識
+  \item 知道預訓練資料從哪裡來、要經過哪些清理，規模大概多大
+  \item 理解 scaling law：loss 怎麼隨參數量與資料量下降，並推導「給定算力，模型該多大、資料該多少」
+  \item 理解三種浮點格式的取捨，以及混合精度訓練為什麼要 float32 的主權重與 loss scaling
+  \item 會算訓練需要多少記憶體；理解 DDP、ZeRO、張量平行、流水線平行各自在切什麼
+  \item 會用 $6ND$ 估算訓練成本，並看懂 loss 曲線
+  \item 把每個概念對應到 \code{train\_pretrain.py} 與 \code{trainer\_utils.py} 的行號
+\end{goals}
+
+\textbf{先修}：第 2 課（梯度累積、梯度裁剪、學習率排程、warmup）、第 3 課（訓練迴圈、AdamW、\code{PretrainDataset}）、第 4 課（交叉熵）、第 5 課（參數量 $12LC^2$、運算量 $2N$／$6N$）。
+
+\section{預訓練在學什麼}
+
+\subsection{同一個遊戲，玩幾千億次}
+預訓練就是第 4、5 課的「猜下一個字」，只是在\textbf{非常大量}的文字上反覆練習。資料不需要任何人工標註：文字本身就是題目，也是答案。這叫\textbf{自監督學習}（self-supervised learning）。
+
+\subsection{為什麼猜字能學到這麼多}
+\textbf{一句話}：要把下一個字猜準，模型被迫學會文字背後的一切規律。
+
+想想看，要猜準下面這些句子的下一個字，需要知道什麼：
+\begin{center}\small
+\begin{tabular}{ll}
+\toprule
+前文 & 要猜準需要的能力 \\
+\midrule
+「我昨天去了」→「超市」 & 語法、常見搭配 \\
+「法國的首都是」→「巴黎」 & 世界知識 \\
+「3 加 5 等於」→「8」 & 簡單算術 \\
+「他打開冰箱，發現牛奶已經」→「過期」 & 常識、因果 \\
+「def add(a, b): return」→「a + b」 & 程式語言 \\
+\bottomrule
+\end{tabular}
+\end{center}
+資料夠多、模型夠大時，最省力的「猜準方法」就是真的把這些規律學起來。有一種常見的說法是：猜下一個字就是在\textbf{壓縮}資料。交叉熵 $-\log p$ 可以解讀成「用這個模型去編碼文字，每個 token 平均要多少資訊量」（用 $\log_2$ 算就是位元數；本講義用自然對數，單位叫 nat）：模型越會猜，常出現的內容就能用越短的碼表示，就像第 4 課 Huffman 編碼給常見字短碼。而要把世界上的文字壓得越小，就越需要理解產生這些文字的世界。
+
+\begin{histbox}[從「預訓練 + 微調」到「只要預訓練」]
+\textbf{GPT-1}（2018）證明了「先在大量書本上預訓練，再針對各任務微調（拿預訓練好的模型，用少量特定任務的資料繼續訓練）」比從頭訓練每個任務好得多。\textbf{GPT-2}（2019）發現模型夠大、資料夠多時，不用微調，直接在提示裡描述任務就能做一些事（zero-shot）。\textbf{GPT-3}（2020）把規模推到 1750 億參數、3000 億個 token，在提示裡放幾個範例就能學會新任務（few-shot）。從此「預訓練」成為整個流程裡最貴、也最決定能力上限的一步。之後的 SFT、DPO、強化學習（第 11、14、15 課）主要是把預訓練學到的能力「引導出來」、調整成想要的行為。
+\end{histbox}
+
+預訓練完的模型叫 \textbf{base model}（基礎模型）。它很會接龍，但不會聊天：你問它一個問題，它可能接著出更多問題，因為網路上的問題後面常常接著別的問題。學會「一問一答」是第 11 課 SFT 的工作。
+
+\section{資料}
+
+\subsection{從哪裡來}
+大型模型的預訓練資料通常混合了：
+\begin{itemize}
+  \item \textbf{網頁}：最大宗。公開的 Common Crawl 計畫定期抓取整個網路，累積了數 PB 的原始網頁。
+  \item \textbf{書籍、論文、百科}：品質高，量相對少。
+  \item \textbf{程式碼}：例如 GitHub 上的公開程式碼。研究者普遍認為它也有助於推理能力。
+  \item \textbf{對話、問答}、數學資料、多語言資料等。
+\end{itemize}
+
+\subsection{清理}
+原始網頁大部分是垃圾：選單、廣告、重複的模板、亂碼、低品質或有害的內容。常見的處理：
+\begin{enumerate}
+  \item \textbf{抽取正文}：從 HTML 裡取出真正的文字。
+  \item \textbf{語言辨識}：分出中文、英文等。
+  \item \textbf{規則過濾}：太短、標點比例怪異、重複行太多的頁面丟掉。
+  \item \textbf{去重}：同一段文字在網路上可能出現成千上萬次。同一段話看 1 萬遍，等於變相把它在 loss 裡的權重放大 1 萬倍。Lee 等（2022）發現去重能讓模型少背誦訓練資料、訓練也更有效率。
+  \item \textbf{品質打分}：用一個小模型判斷每篇文件的品質（例如「像不像教科書、百科」），只留高分的。
+\end{enumerate}
+最後還要決定\textbf{配比}：網頁、書、程式碼、數學各占多少。配比對模型能力的影響很大，各家通常不完全公開。
+
+\subsection{規模}
+\begin{center}\small
+\begin{tabular}{lrr}
+\toprule
+模型 & 參數量 & 預訓練 token 數 \\
+\midrule
+GPT-3（2020） & 175B & 0.3T \\
+Chinchilla（2022） & 70B & 1.4T \\
+LLaMA-1 7B（2023） & 7B & 1T \\
+LLaMA-3 8B（2024） & 8B & 15T \\
+Qwen3（2025） & 0.6B–235B & 約 36T \\
+\bottomrule
+\end{tabular}
+\end{center}
+（B = 十億，T = 兆。）幾年之間，資料量增加了上百倍，而且小模型也用非常多的資料訓練。為什麼？看第 3 節的 scaling law。
+
+\subsection{MiniMind 的資料}
+資料是 JSONL 格式，每行一個 JSON：
+\begin{minted}{text}
+{"text": "如何才能擺脫拖延症？治癒拖延症並不容易，但以下建議可能有所幫助。"}
+\end{minted}
+README 建議的入門資料是 \code{pretrain\_t2t\_mini.jsonl}（1.2 GB）。中文在 UTF-8 裡每個字約 3 個位元組，MiniMind 的 tokenizer 約 1.5–1.7 個字一個 token（第 4 課），粗估 $1.2\times10^9\div3\approx4\times10^8$ 個字、再 $\div1.6\approx2.5\times10^8$，約 2–3 億個 token（JSON 的 \code{\{"text":} 等符號也占位元組，實際會再少一點）——比真正的大模型少了幾萬倍，所以 MiniMind 的能力有限是預期中的。
+
+\textbf{怎麼變成訓練樣本}：\code{PretrainDataset}（第 3 課）把每一行變成「開始符號 + 文字的 token + 結束符號」，太長就截斷，太短就在後面補 padding 到固定長度 \code{max\_seq\_len}。padding 位置的 label 設成 $-100$，不算 loss（第 3 課）。
+
+\textbf{長度的取捨}：腳本預設 \code{max\_seq\_len=340}（單位是 token，不是字），README 的資料說明則建議 mini 資料用約 768。設太短，長文章被截斷、模型沒見過長的上下文；設太長，短文章後面全是 padding——不算 loss，但仍然要做 forward、backward，浪費運算。大模型的訓練通常改用 \textbf{packing}：把好幾篇文章用結束符號串起來，切成剛好等長的片段，完全不需要 padding。
+
+\section{Scaling law：多大的模型、多少資料}
+
+\subsection{冪律}
+\textbf{一句話}：模型越大、資料越多、算力越多，loss 就越低，而且下降的方式非常規律，可以事先預測。
+
+比喻：每把模型放大 10 倍，loss 就打同樣的折扣（約 84 折）；折扣可以一直疊，但每次只打一樣多。這種關係叫\textbf{冪律}（power law）。Kaplan 等人（OpenAI, 2020）訓練了上百個不同大小的語言模型，發現在其他條件不成為瓶頸時，loss 和參數量 $N$ 的關係正是如此：
+\[
+L(N)\approx\Big(\frac{N_c}{N}\Big)^{\alpha_N},\qquad \alpha_N\approx0.076
+\]
+$N_c$ 是擬合出來的常數，不用記；$\alpha_N$ 決定「每放大 10 倍打幾折」：$10^{-\alpha_N}$。資料量 $D$ 和算力也各有類似的冪律。冪律取對數後是直線：$\log L=\alpha_N\log N_c-\alpha_N\log N$，所以在 log-log 圖上，loss 隨規模下降是一條直線，橫跨了好幾個數量級。
+
+\textbf{手算}：$\alpha_N=0.076$，參數變 10 倍，loss 變成原本的 $10^{-0.076}\approx0.84$ 倍，也就是降 16\%。要降一半，參數要變 $2^{1/0.076}\approx9000$ 倍。這說明了兩件事：規模有用，但\textbf{非常貴}。
+
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,x=1.1cm,y=1.4cm]
+  \draw[->] (0,0) -- (5.3,0) node[right] {參數量 $N$（對數刻度）};
+  \draw[->] (0,0) -- (0,2.3) node[above] {loss（對數刻度）};
+  \foreach \x/\l in {0.5/$10^6$,1.5/$10^7$,2.5/$10^8$,3.5/$10^9$,4.5/$10^{10}$} \draw (\x,0.05) -- (\x,-0.05) node[below] {\l};
+  \draw[thick,accent] (0.3,2.0) -- (4.8,0.7);
+  \foreach \x in {0.5,1.5,2.5,3.5} \fill[accent] (\x,{2.0-(\x-0.3)*1.3/4.5}) circle (1.5pt);
+  \draw[dashed,gray] (3.5,1.08) -- (4.5,0.79);
+  \node[anchor=west,font=\footnotesize,align=left] at (2.7,1.7) {小模型的實驗點連成直線，\\延長就能預測大模型};
+\end{tikzpicture}
+\end{center}
+這個規律的意義在於\textbf{可預測}：先用小模型做實驗、畫出直線，就能預測大模型的 loss，決定要不要花大錢訓練。
+
+\subsection{Chinchilla：算力固定時，模型和資料要一起長大}
+算力有限時，該把錢花在「更大的模型」還是「更多的資料」？第 5 課算過，訓練運算量約是
+\[
+C\approx6ND
+\]
+（注意：這裡的 $C$ 是算力 compute，不是第 5 課的隱藏維度。）所以 $N$ 和 $D$ 是在搶同一筆預算。Hoffmann 等人（DeepMind, 2022，模型叫 Chinchilla）用另一種形式擬合 loss：
+\[
+L(N,D)=E+\frac{A}{N^{\alpha}}+\frac{B}{D^{\beta}}
+\]
+三項的意思：$E$ 是語言本身的不確定性（再大的模型也消不掉）；$A/N^\alpha$ 是「模型太小」造成的損失；$B/D^\beta$ 是「資料太少」造成的損失。他們擬合出 $\alpha\approx0.34$、$\beta\approx0.28$。（這裡的 $\alpha$、$\beta$、$E$ 只是擬合的係數，跟 AdamW 的 $\beta_1$、$\beta_2$、第 9 課的專家數 $E$ 無關。）
+
+\begin{derivbox}[給定算力 $C$，最佳的 $N$ 和 $D$]
+把 $D=C/(6N)$ 代進去，只剩一個變數 $N$：
+\[
+L(N)=E+AN^{-\alpha}+B\Big(\frac{6N}{C}\Big)^{\beta}
+\]
+$AN^{-\alpha}$ 這項隨 $N$ 變大而下降，$B(6N/C)^\beta$ 這項隨 $N$ 變大而上升（同樣算力下資料變少了），中間有一個最低點。對 $N$ 微分、令它等於 0：
+\[
+-\alpha AN^{-\alpha-1}+\beta B\Big(\frac{6}{C}\Big)^{\beta}N^{\beta-1}=0
+\quad\Rightarrow\quad
+N^{\alpha+\beta}=\frac{\alpha A}{\beta B}\Big(\frac{C}{6}\Big)^{\beta}
+\]
+兩邊開 $(\alpha+\beta)$ 次方，右邊的常數部分不影響「跟 $C$ 的幾次方成正比」，所以
+\[
+N_{\text{opt}}\propto C^{\beta/(\alpha+\beta)},\qquad D_{\text{opt}}=\frac{C}{6N_{\text{opt}}}\propto C^{\alpha/(\alpha+\beta)}
+\]
+代入 $\alpha=0.34$、$\beta=0.28$：$N_{\text{opt}}\propto C^{0.45}$、$D_{\text{opt}}\propto C^{0.55}$。兩個指數都接近 $0.5$：\textbf{算力每多 4 倍，模型和資料各大約加倍}（$4^{0.5}=2$）。精確地說，$4^{0.45}\approx1.87$、$4^{0.55}\approx2.14$，兩者相乘剛好是 4。（論文用三種方法估計，結果都在 0.5 附近。）
+\end{derivbox}
+
+由此得到一個常被引用的經驗法則：\textbf{每個參數大約配 20 個 token}。Chinchilla 本身是 70B 參數、1.4T token（正好 20 倍），它跟同樣算力、但參數多 4 倍、資料少 4 倍的 Gopher（280B）比，表現更好。在此之前，Kaplan 的結論偏向「優先把模型做大」，GPT-3（175B 只用 0.3T token，不到 2 倍）就是那個思路下的產物——用 Chinchilla 的標準看，它的資料嚴重不足。（兩篇結論不同的原因之一，是 Kaplan 的實驗沒有為每種訓練長度調好學習率排程，低估了多看資料的價值。）
+
+\subsection{為什麼現在的小模型用遠超過 20 倍的資料}
+Chinchilla 回答的是「\textbf{訓練}算力固定時，怎樣 loss 最低」。但模型訓練一次，要被使用上億次：\textbf{推理}的成本跟參數量成正比（每個 token 約 $2N$，第 5 課）。所以業界寧願多花訓練算力，把一個\textbf{小}模型用遠超過 20 倍的資料訓練到很好（LLaMA-3 8B 用了 15T token，約 1900 倍），換來便宜的推理。loss 雖然不是「同算力最低」，但仍然隨資料增加持續下降。
+
+\textbf{MiniMind 的位置}：64M 參數，照 20 倍法則需要約 13 億個 token；mini 資料粗估 2–3 億個 token，跑 2 個 epoch（預設）也只有約 5 億。資料是 MiniMind 最主要的限制之一。
+
+\section{最佳化的設定}
+第 2、3 課已經講過各個零件，這裡把預訓練實際用到的串起來：
+\begin{itemize}
+  \item \textbf{AdamW}（Loshchilov \& Hutter, 2019）：Adam 對每個參數維護梯度的移動平均 $m$ 與梯度平方的移動平均 $v$，更新量約為 $\eta\cdot m/\sqrt v$，所以每個參數的步伐大小差不多是學習率 $\eta$（第 3 課）；「W」是把權重衰減（weight decay）跟梯度更新分開處理。MiniMind 用 PyTorch 的預設值（$\beta_1=0.9$、$\beta_2=0.999$、weight decay $0.01$）。
+  \item \textbf{學習率排程}：MiniMind 的 \code{get\_lr} 從 $\eta$ 沿餘弦曲線降到 $0.1\eta$，可選 warmup（第 2 課）。預訓練 $\eta=5\times10^{-4}$。
+  \item \textbf{有效 batch}：每次 32 句，累積 8 次才更新一次（梯度累積，第 2 課），有效 batch 是 $32\times8=256$ 句，最多 $256\times340=87{,}040$ 個 token 位置。batch 越大，梯度估計越準、可以用比較大的學習率，但 batch 大到某個程度後，再加大也幾乎不會讓梯度更準，這個門檻叫 critical batch size（McCandlish 等, 2018）。「最多」是因為有 padding。
+  \item \textbf{梯度裁剪}：梯度的總長度超過 1.0 就等比例縮小，防止偶爾出現的超大梯度把模型打壞（第 2 課）。
+\end{itemize}
+
+\section{混合精度}
+
+\subsection{三種浮點格式}
+浮點數 = 符號 × 尾數 × $2^{\text{指數}}$。位元數固定時，分給\textbf{指數}的位元決定能表示的\textbf{範圍}，分給\textbf{尾數}的位元決定\textbf{精度}（相鄰兩個能表示的數有多近）。
+\begin{center}\small
+\begin{tabular}{lccccc}
+\toprule
+格式 & 總位元 & 指數 & 尾數 & 最大值 & 1 附近的間距 \\
+\midrule
+float32 & 32 & 8 & 23 & $3.4\times10^{38}$ & $2^{-23}\approx1.2\times10^{-7}$ \\
+float16 & 16 & 5 & 10 & \textbf{65504} & $2^{-10}\approx9.8\times10^{-4}$ \\
+bfloat16 & 16 & 8 & 7 & $3.4\times10^{38}$ & $2^{-7}\approx\mathbf{7.8\times10^{-3}}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{derivbox}[float16 的範圍從哪來]
+float16 有 5 個指數位元，指數偏移 15。全 1 的指數保留給無限大與 NaN，所以最大的指數是 $30-15=15$；尾數全 1 是 $1+(1-2^{-10})$。最大值：
+\[
+(2-2^{-10})\times2^{15}=65504
+\]
+最小的正規數是 $2^{1-15}=2^{-14}\approx6.1\times10^{-5}$。比它更小的數進入「次正規數」，有效位數越來越少。次正規數最小是 $2^{-14}\times2^{-10}=2^{-24}\approx6.0\times10^{-8}$，比它更小的數直接變成 0（下溢）。bfloat16 有 8 個指數位元，跟 float32 一樣，所以範圍跟 float32 相同；代價是尾數只有 7 位。
+\end{derivbox}
+
+\begin{center}
+\begin{tikzpicture}[font=\footnotesize\sffamily,x=0.3cm,y=0.75cm]
+  \foreach \name/\y/\e/\m in {float32/0/8/23, float16/-1.2/5/10, bfloat16/-2.4/8/7} {
+    \node[anchor=east] at (-0.5,\y+0.35) {\name};
+    \fill[warnbg] (0,\y) rectangle (1,\y+0.7);
+    \fill[accent!35] (1,\y) rectangle (1+\e,\y+0.7);
+    \fill[mmfr!25] (1+\e,\y) rectangle (1+\e+\m,\y+0.7);
+    \draw (0,\y) rectangle (1+\e+\m,\y+0.7);
+    \node at (1+\e/2,\y+0.35) {指數 \e};
+    \node at (1+\e+\m/2,\y+0.35) {尾數 \m};
+  }
+  \node[anchor=west] at (34,0.25) {紅：符號 1 位元};
+\end{tikzpicture}
+\end{center}
+
+\begin{icbox}[位元分配的取捨]
+這是你在數位設計做定點／浮點格式時的老問題。bfloat16 就是把 float32 的尾數砍掉後 16 位、指數不動：轉回 float32 只要在尾數後面補 0，轉成 bfloat16 最簡單的做法是直接截斷（PyTorch 實際用「四捨五入到偶數」），硬體都很便宜。乘法器的面積大約跟尾數位數的平方成正比，16 位元格式的乘法器比 float32 小很多，這是 GPU 上 16 位元算得快的根本原因。
+\end{icbox}
+
+\subsection{為什麼「混合」：主權重要用 float32}
+16 位元算得快、省記憶體，但不能全部用 16 位元。
+
+\textbf{手算}：一個權重是 1.0，這一步的更新量是 0.001（學習率 $10^{-3}$ 左右，AdamW 的步伐約等於學習率）。在 bfloat16 裡，1 附近相鄰兩個數的間距是 $2^{-7}\approx0.0078$，$1.0+0.001=1.001$ 會被四捨五入回 \textbf{1.0}——更新完全消失了。用 float16 也只能勉強表示（間距 0.00098）。訓練幾萬步，每一步的小更新都被吃掉，模型就學不動了。
+
+所以 Micikevicius 等人（2018）提出的\textbf{混合精度訓練}：
+\begin{itemize}
+  \item 參數的「正本」（master weights）用 float32 保存，更新也在 float32 上做。
+  \item forward、backward 的矩陣乘法用 16 位元計算（快）。
+  \item 對精度敏感的運算（softmax、loss、RMSNorm 的平方和）仍然用 float32（第 1 課讀過 RMSNorm 第 60 行的 \code{.float()}，就是這個用意）。
+\end{itemize}
+\textbf{為什麼矩陣乘法用 16 位元就沒事，更新卻不行？}兩個原因。第一，GPU 做 16 位元矩陣乘法時，內部的累加器是 float32（Tensor Core 的乘積用 float32 加總），長串的乘加不會越加越不準——就像 MAC 單元的 accumulator 通常比乘數寬。第二，矩陣乘法的捨入誤差每次方向不同，像小雜訊，大致會互相抵消；更新被吃掉則是\textbf{每一步都系統性地歸零}，誤差一路累積。
+
+PyTorch 的 \code{autocast} 自動處理第二、三點：在它的區塊裡，矩陣乘法自動轉成 16 位元，它認為敏感的運算保留 float32。參數本身一直是 float32。
+
+\subsection{Loss scaling：只有 float16 需要}
+float16 的範圍小，很小的梯度（例如 $10^{-8}$）會直接下溢成 0。解法是 \textbf{loss scaling}：backward 之前先把 loss 乘上一個大數 $s$（例如 $2^{16}$），由鏈鎖律，所有梯度都跟著放大 $s$ 倍，就不會下溢；更新參數之前再除以 $s$ 還原。但 $s$ 太大，梯度會超過 65504 而上溢成無限大，所以 $s$ 要在「不下溢」和「不上溢」之間找平衡。PyTorch 的 \code{GradScaler} 會自動調整 $s$：發現梯度出現無限大就把 $s$ 減半並跳過這一步，一段時間沒問題就把 $s$ 加倍。
+
+bfloat16 的範圍跟 float32 一樣，$10^{-8}$ 也表示得出來（實測 $10^{-8}$ 轉成 bfloat16 是 $1.0012\times10^{-8}$），\textbf{不需要} loss scaling。這是近年訓練普遍改用 bfloat16 的主要原因。MiniMind 預設 bfloat16；GPU 不支援時才退回 float16 並啟用 \code{GradScaler}。
+
+\section{記憶體與分散式訓練}
+
+\subsection{訓練需要多少記憶體}
+\textbf{一句話}：用 AdamW 訓練時，每個參數大約要 16 個位元組，還沒算上中間結果。
+
+\begin{center}\small
+\begin{tabular}{lr}
+\toprule
+項目（MiniMind 的做法：float32 參數 + autocast） & 每個參數 \\
+\midrule
+參數（float32） & 4 bytes \\
+梯度（float32） & 4 bytes \\
+AdamW 的 $m$、$v$（各 float32） & 8 bytes \\
+\midrule
+合計 & 16 bytes \\
+\bottomrule
+\end{tabular}
+\end{center}
+另一種常見做法（ZeRO 論文採用）：16 位元的參數 2 bytes、16 位元的梯度 2 bytes，optimizer 狀態則是 float32 的主權重、$m$、$v$ 各 4 bytes 共 12 bytes，合計也是 16 bytes。
+
+\textbf{手算}：MiniMind 64M 參數 $\times16\approx1$ GB。一個 7B 的模型就是 112 GB，單張 80 GB 的 GPU 根本放不下——這還沒算 \textbf{activation}（forward 時存下來、backward 要用的中間結果），它跟 batch 大小與序列長度成正比，常常比參數還大（第 3 課）。
+
+\subsection{DDP：資料平行}
+\textbf{一句話}：每張卡放一份完整的模型，各自吃不同的資料，算完梯度後大家取平均。每張卡由一個獨立的程式（進程）控制，進程的編號叫 rank，rank 0 是主進程。
+
+\begin{enumerate}
+  \item 資料切成 $G$ 份（$G$ 張 GPU），每張卡拿不同的 batch。
+  \item 每張卡各自 forward、backward，得到自己的梯度。
+  \item 所有卡把梯度\textbf{取平均}（all-reduce），每張卡拿到相同的平均梯度、做相同的更新，模型保持一致。
+\end{enumerate}
+效果等於 batch 大了 $G$ 倍。有效 batch 是 \code{batch\_size} $\times$ \code{accumulation\_steps} $\times G$。
+
+\textbf{all-reduce 的通訊量}：常用的 ring all-reduce 把 $G$ 張卡排成一圈，梯度切成 $G$ 段，分兩個階段：
+\begin{enumerate}
+  \item \textbf{reduce-scatter}（$G-1$ 步）：每一步，每張卡把手上的某一段傳給右邊的鄰居，鄰居把它加到自己的同一段上。$G-1$ 步之後，每張卡各有\textbf{一段}是所有卡加總好的。
+  \item \textbf{all-gather}（$G-1$ 步）：再繞 $G-1$ 步，把加總好的段傳給大家。
+\end{enumerate}
+每一步每張卡傳 $1/G$ 的梯度，共 $2(G-1)$ 步，所以每張卡收發的資料量是梯度大小的 $2(G-1)/G$ 倍——卡越多越接近 2 倍，幾乎不隨卡數增加。例如 $G=3$：$2\times2/3\approx1.33$ 倍。MiniMind 的梯度是 256 MB（float32），卡多時每做一次 all-reduce，每張卡約要收發 0.5 GB。
+
+\begin{icbox}[DDP ≈ 多核 + 同步屏障；ring all-reduce ≈ 環狀匯流排]
+每張卡像一顆獨立的核心，跑同一份程式、處理不同的資料；all-reduce 就像每一步結束前大家交換結果取平均。ring all-reduce 把一次大交換拆成 $2(G-1)$ 個小步驟，每一步每張卡只跟左右鄰居傳一小段，讓每條連線的頻寬都被充分利用——跟 NoC 上的環狀拓撲是同一個想法。卡之間的頻寬（NVLink、PCIe）因此直接影響多卡效率。
+\end{icbox}
+
+DDP 要求模型放得進單張卡。放不下時，就要把模型本身切開。
+
+\subsection{ZeRO：把不重複的東西切開}
+Rajbhandari 等人（2020）觀察到：DDP 裡每張卡都存了一份\textbf{完整}的參數、梯度、optimizer 狀態，$G$ 張卡就存了 $G$ 份一模一樣的東西。ZeRO（Zero Redundancy Optimizer）把它們切成 $G$ 份，每張卡只負責一份：
+\begin{itemize}
+  \item \textbf{ZeRO-1}：只切 optimizer 狀態（16 bytes 裡的 8 或 12 bytes）。
+  \item \textbf{ZeRO-2}：再切梯度。
+  \item \textbf{ZeRO-3}：連參數也切，用到時再從別的卡拿過來。記憶體變成約 $16N/G$。
+\end{itemize}
+論文的例子（7.5B 參數、64 張卡、每個參數 $2+2+12$ bytes）：
+\begin{center}\small
+\begin{tabular}{lcccc}
+\toprule
+ & DDP & ZeRO-1 & ZeRO-2 & ZeRO-3 \\
+\midrule
+每張卡 & 120 GB & 約 31.4 GB & 約 16.6 GB & 約 1.9 GB \\
+\bottomrule
+\end{tabular}
+\end{center}
+（ZeRO-1：$7.5\text{B}\times(2+2+12/64)$；ZeRO-2：$7.5\text{B}\times(2+(2+12)/64)$；ZeRO-3：$7.5\text{B}\times16/64$。）代價是更多的通訊。PyTorch 內建的 FSDP 就是 ZeRO-3 這一類的方法。
+
+\subsection{張量平行與流水線平行}
+\begin{itemize}
+  \item \textbf{張量平行}（tensor parallelism，Megatron-LM, Shoeybi 等 2019）：把\textbf{一個}矩陣乘法切到好幾張卡上。以 FFN $\phi(XW_1)W_2$、2 張卡為例（數學寫法 $Y=XW$；PyTorch 存的是轉置）：把 $W_1$ 依欄切成兩半，每張卡算 $H_a=\phi(XW_1^{(a)})$、$H_b=\phi(XW_1^{(b)})$——激活函數是逐元素的，各算各的沒問題；再把 $W_2$ 依列切成對應的兩半，由分塊矩陣乘法
+  \[
+  [H_a,\ H_b]\begin{bmatrix}W_2^{(a)}\\W_2^{(b)}\end{bmatrix}=H_aW_2^{(a)}+H_bW_2^{(b)}
+  \]
+  每張卡各算一項，最後只需要一次加總（all-reduce）。中間完全不用通訊。即使如此，每一層都要加總一次，通訊仍然非常頻繁，所以通常只在同一台機器、用高速連線的幾張卡之間做。
+  \item \textbf{流水線平行}（pipeline parallelism，GPipe, Huang 等 2019）：把\textbf{不同的層}放在不同的卡上，資料像流水線一樣一站一站傳。為了不讓後面的卡乾等，把 batch 切成很多個 micro-batch 輪流送入；仍會有一段「氣泡」時間有卡在空轉（下圖：4 張卡、4 個 micro-batch，灰色是空轉）。
+  \begin{center}
+  \begin{tikzpicture}[font=\scriptsize\sffamily,x=0.55cm,y=0.45cm]
+    \foreach \g in {0,...,3} {
+      \node[anchor=east] at (-0.2,-\g-0.5) {卡 \g};
+      \foreach \t in {0,...,6} {
+        \pgfmathtruncatemacro{\mb}{\t-\g}
+        \ifnum\mb<0 \fill[gray!25] (\t,-\g) rectangle ++(1,-1);
+        \else\ifnum\mb>3 \fill[gray!25] (\t,-\g) rectangle ++(1,-1);
+        \else \fill[accent!30] (\t,-\g) rectangle ++(1,-1); \node at (\t+0.5,-\g-0.5) {\mb};
+        \fi\fi
+        \draw (\t,-\g) rectangle ++(1,-1);
+      }
+    }
+    \node[anchor=west] at (7.3,-2) {時間 →（只畫 forward）};
+  \end{tikzpicture}
+  \end{center}
+\end{itemize}
+大型模型的訓練會同時使用資料平行、張量平行、流水線平行（稱為 3D 平行）。MiniMind 很小，只需要 DDP。
+
+\begin{icbox}[三種平行 ≈ 三種切電路的方法]
+資料平行像複製好幾份同樣的電路、處理不同的輸入；張量平行像把一個很寬的運算單元切成好幾片並排，每片算一部分 bit；流水線平行就是 pipeline：把組合邏輯切成好幾級，每一級一個暫存器，pipeline 剛開始填充與最後排空時的閒置，就是那段「氣泡」。
+\end{icbox}
+
+\section{斷點續訓}
+訓練常常要好幾個小時甚至幾個月，中斷後從頭重來很浪費。要從中斷處「接得上」，三樣東西都要恢復：
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+要恢復的 & 為什麼 \\
+\midrule
+模型權重 & 顯而易見 \\
+optimizer 狀態 & AdamW 的 $m$、$v$ 是一路累積來的移動平均；歸零重來的話，前幾百步的更新方向和大小都會跟原本不同，等於重新起跑 \\
+資料進度 & 不能重看已訓練過的 batch，也不能漏看 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+資料進度的做法：每個 epoch 用固定的亂數種子打亂資料（所以每次打亂的順序\textbf{一模一樣}），再把已經訓練過的前 $k$ 個 batch 跳過。另外，存檔時先寫到暫存檔、寫完再改名：寫到一半當機時，舊的存檔不會被毀掉——這是寫檔的標準做法。
+
+\section{成本估算}
+
+\subsection{$6ND$}
+第 5 課 6.3 節推過：訓練時每個 token 約 $6N$ FLOPs（forward $2N$、backward $4N$）。所以整個訓練
+\[
+C\approx6ND\ \text{FLOPs}
+\]
+\textbf{手算 GPT-3}：$6\times175\times10^9\times300\times10^9\approx3.15\times10^{23}$ FLOPs。如果用每秒 $10^{15}$ 次運算的 GPU（16 位元的峰值等級），一張卡要算 $3.15\times10^8$ 秒，約 10 年。實際上用了上千張卡，而且 GPU 很難跑到峰值：實際達到的運算量除以峰值，叫 \textbf{MFU}（Model FLOPs Utilization），大型訓練通常在 30\%–50\%。
+
+\textbf{手算 MiniMind}：$N=6.4\times10^7$，一個 epoch 粗估 $D\approx2.5\times10^8$ 個 token，$C\approx6\times6.4\times10^7\times2.5\times10^8\approx10^{17}$ FLOPs。README 給的估計值是單卡 RTX 3090 約 1.21 小時（約 4400 秒），換算約每秒 $2\times10^{13}$ 次運算。（$D$ 是粗估，而且 padding 的位置也要算，這只是數量級的檢查。）
+
+\subsection{README 的估計值}
+README「訓練開銷」一節（作者標明是經驗估算值）：單卡 RTX 3090，\code{minimind-3} 跑一個 epoch 的 \code{pretrain\_t2t\_mini} 約 1.21 小時、\code{sft\_t2t\_mini} 約 1.10 小時，合計約 2.3 小時；以約 1.3 元人民幣／小時的租卡價格計，約 3 元。MoE 版（198M-A64M）兩者合計約 3.2 小時。
+
+\section{讀懂 loss 曲線}
+\begin{itemize}
+  \item \textbf{起點約 8.8–8.9}：$\ln6400\approx8.76$，也就是隨機猜（第 4 課；隨機模型實測略高）。如果不在這附近，先懷疑程式有錯。
+  \item \textbf{一開始陡降}：很快學會常見字、標點、常見詞組。
+  \item \textbf{之後緩慢下降}：學更細的語法與知識，越來越難，符合 scaling law 的冪律。
+  \item \textbf{鋸齒}：每個 batch 的內容難度不同，loss 本來就會抖動；看的是趨勢。
+  \item \textbf{突然暴衝}（loss spike）：大型訓練偶爾會出現，常見原因是學習率太大、遇到怪異的資料、數值不穩定（第 8 課的 QK-Norm 就是為此設計）。通常的處理是退回較早的存檔、跳過那段資料或調低學習率。
+\end{itemize}
+loss 也常換算成\textbf{困惑度}（perplexity）：$\mathrm{PPL}=e^{\text{loss}}$。直覺是「模型平均在幾個字之間猶豫」：loss 8.76 對應 PPL 6400（完全瞎猜），loss 3 對應 PPL 約 20。
+
+在 lab 裡，你會在 CPU 上用 MiniMind README 的句子（約 420 行）訓練一個 1.26M 參數的小 MiniMind 20 個 epoch：loss 從 8.8 降到 2 以下（約 1.7），生成的文字常常是 README 原句的片段拼貼——資料太少、同一批句子看了 20 遍，模型在\textbf{背}它們（第 3 課的過擬合）。真正的預訓練資料大上幾萬倍，模型背不完，只能學規律。
+
+\section{對照 MiniMind 程式碼}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 程式碼怎麼做 \\
+\midrule
+資料 → token、padding、label $-100$ & \code{lm\_dataset.py} 40–58 & \code{PretrainDataset} \\
+學習率、batch、累積、裁剪、長度等設定 & 78–91 & 命令列參數的預設值 \\
+學習率排程 & 29–31；\code{trainer\_utils.py} 57–62 & 餘弦，最低 $0.1\eta$ \\
+混合精度的格式選擇 & 113–115；\code{trainer\_utils.py} 47–53 & 不支援 bfloat16 時退回 float16 \\
+\code{autocast} & 116、33–36 & CPU 上不啟用 \\
+loss scaling & 131、38、41、44–45 & 只有 float16 時啟用 \\
+梯度累積 & 36、40、47 & loss 除以累積步數，每 8 步更新一次 \\
+梯度裁剪 & 42 & \code{clip\_grad\_norm\_(..., 1.0)} \\
+AdamW & 132 & PyTorch 預設超參數 \\
+DDP：初始化、切資料、梯度平均 & 103–105、130、147–148 & \\
+只在主進程印 log、存檔 & 59；\code{trainer\_utils.py} 36–43 & \\
+存檔與續訓 & 59–69、110、134–141 & \code{lm\_checkpoint} \\
+續訓：資料順序與跳過 & 151–161 & 固定種子 + \code{SkipBatchSampler} \\
+先寫暫存檔再改名 & \code{trainer\_utils.py} 98–100、126–128 & \code{os.replace} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+（沒有註明檔名的行號都是 \code{trainer/train\_pretrain.py}。）
+
+\subsection{主程式的 9 個步驟（第 102–166 行）}
+主程式用註解分成 9 步。SFT、DPO 等其他訓練腳本也是同一個骨架，之後的課只講不同的地方：
+\begin{center}\small
+\begin{tabularx}{\linewidth}{c l X}
+\toprule
+步驟 & 行號 & 做什麼 \\
+\midrule
+1 & 102–105 & 初始化多卡環境（若有），設定亂數種子（每張卡不同；第 153 行每個 epoch 又會重設） \\
+2 & 107–110 & 建 \code{MiniMindConfig}；若 \code{--from\_resume 1} 就讀取續訓檔 \\
+3 & 112–116 & 決定 bfloat16 或 float16，建 \code{autocast} 環境 \\
+4 & 118–125 & （選用）訓練紀錄工具 SwanLab \\
+5 & 127–132 & 建模型與 tokenizer、資料集、\code{GradScaler}、AdamW \\
+6 & 134–141 & 從續訓檔恢復模型、optimizer、scaler 與進度 \\
+7 & 143–148 & （選用）\code{torch.compile}（把模型編譯成較快的版本）；多卡時包成 DDP \\
+8 & 150–161 & 每個 epoch：決定資料順序、跳過已訓練的 batch、呼叫 \code{train\_epoch} \\
+9 & 163–166 & 多卡時等所有進程結束 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+第 128 行的 \code{init\_model}（\code{trainer\_utils.py} 第 144 行起）在 \code{--from\_weight none}（預訓練的預設）時建立一個隨機初始化的模型（第 5 課：標準差 0.02）。
+
+\subsection{混合精度（第 113–116、131 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=113]{python}
+    device_type = "cuda" if torch.device(args.device).type == "cuda" else "cpu"
+    args.dtype = resolve_dtype(args.dtype, args.device)
+    dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
+    autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
+\end{minted}
+\begin{itemize}
+  \item 第 114 行：\code{resolve\_dtype} 檢查 GPU 是否原生支援 bfloat16，不支援（例如較舊的卡）就退回 float16。
+  \item 第 116 行：\code{autocast} 就是 5.2 節的「矩陣乘法用 16 位元、敏感運算保留 float32」；CPU 上用 \code{nullcontext()}（一個什麼都不做的 \code{with}），全程 float32。注意模型參數從頭到尾是 float32——這就是 5.2 節的主權重。
+  \item 第 131 行：\code{GradScaler(enabled=(args.dtype == 'float16'))}——只有 float16 才啟用 loss scaling（5.3 節）。bfloat16 時它是一個「什麼都不做」的空殼，第 38、41、44、45 行的呼叫都直接通過。
+\end{itemize}
+
+\subsection{一步訓練（第 24–47 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=29]{python}
+        lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
+        for param_group in optimizer.param_groups:
+            param_group['lr'] = lr
+
+        with autocast_ctx:
+            res = model(input_ids, labels=labels)
+            loss = res.loss + res.aux_loss
+            loss = loss / args.accumulation_steps
+
+        scaler.scale(loss).backward()
+
+        if step % args.accumulation_steps == 0 or step == iters:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+
+            scaler.step(optimizer)
+            scaler.update()
+
+            optimizer.zero_grad(set_to_none=True)
+\end{minted}
+\begin{itemize}
+  \item 第 29–31 行：每一步重新算學習率（第 4 節的餘弦排程），寫進 optimizer。
+  \item 第 33–35 行：在 \code{autocast} 裡做 forward。\code{res.loss} 是交叉熵（第 5 課第 9 節），\code{res.aux\_loss} 是 MoE 的輔助 loss（第 9 課；dense 版是 0）。
+  \item 第 36 行：除以累積步數。因為梯度是一路\textbf{加}上去的，8 次 backward 後的總和要近似等於「8 倍大 batch 的平均梯度」，每次就要先除以 8（第 2 課；每個小 batch 有 label 的 token 數不同，所以只是近似）。
+  \item 第 38 行：\code{scaler.scale(loss)} 就是 loss 乘上 $s$（float16 時），再 backward。
+  \item 第 40 行：每 8 步才進入更新（\code{or step == iters}：最後不滿 8 步也要更新一次）。第 41 行先把梯度除回 $s$（裁剪的門檻 1.0 是針對真實梯度的，必須先還原）；第 42 行梯度裁剪；第 44 行 \code{scaler.step} 檢查有沒有無限大，沒有才真的呼叫 AdamW 更新；第 45 行調整 $s$；第 47 行清空梯度，準備下一輪累積。
+\end{itemize}
+
+\subsection{DDP（第 103–105、130、147–148 行）}
+\begin{itemize}
+  \item 用 \code{torchrun --nproc\_per\_node G train\_pretrain.py} 啟動，會開 $G$ 個進程、每個控制一張 GPU。第 103 行 \code{init\_distributed\_mode} 建立進程之間的通訊（\code{torchrun} 是 PyTorch 附的啟動程式）；第 105 行每個進程用不同的種子（之後第 153 行每個 epoch 會重設成跟 rank 無關的種子）。
+  \item 第 130 行 \code{DistributedSampler}：把資料切成 $G$ 份（6.2 節的步驟 1）。
+  \item 第 148 行包成 \code{DistributedDataParallel}：之後的 \code{backward()} 會自動做 all-reduce（步驟 3）。注意 MiniMind 在梯度累積期間\textbf{每次} backward 都會同步，一次更新要通訊 8 次；常見的做法是在前 7 次用 \code{model.no\_sync()} 跳過同步，只在最後一次做。DDP 要求每個參數在每一步都要有梯度，否則會等不到而報錯——這就是第 9 課 MoE 程式第 174–175 行那個「乘 0 加進去」補丁的原因。
+  \item 第 59 行的 \code{is\_main\_process()}、\code{Logger}（\code{trainer\_utils.py} 第 41–43 行）：只有主進程（rank 0）印 log 和存檔，避免 $G$ 個進程同時寫同一個檔案。
+\end{itemize}
+
+\subsection{存檔與續訓（第 59–69、134–141、150–161 行）}
+\begin{itemize}
+  \item 第 66 行：給推理用的權重轉成 16 位元存（\code{.half()}），檔案小一半。
+  \item 第 67 行：\code{lm\_checkpoint} 另外存一份完整的續訓檔：模型、optimizer（含 $m$、$v$）、scaler、epoch、step，以及當時的 GPU 數量。寫檔時先寫 \code{.tmp}、再 \code{os.replace}（\code{trainer\_utils.py} 第 98–100、126–128 行），就是第 7 節說的「先寫暫存檔再改名」。
+  \item 第 136–141 行：續訓時恢復這三樣東西（第 7 節的表格）。
+  \item 第 153 行：\code{setup\_seed(args.seed + epoch)} 之後 \code{torch.randperm}——每個 epoch 的打亂順序由種子唯一決定，重跑時一模一樣。
+  \item 第 154–155 行：\code{SkipBatchSampler}（\code{trainer\_utils.py} 第 160 行起）照這個順序切 batch，但前 \code{skip} 個直接丟掉。
+  \item （選讀）多卡時資料順序改由 \code{DistributedSampler} 搭配第 152 行的 \code{set\_epoch}（讓每個 epoch 的打亂方式不同）決定；續訓時卡數不同，\code{trainer\_utils.py} 第 134–138 行會依比例換算 step，但資料分配會改變，只能近似接上。
+\end{itemize}
+
+\section{實作}
+\code{lab.ipynb} 共 5 題：
+\begin{enumerate}
+  \item 用真正的 \code{PretrainDataset} 檢查一筆資料：開始／結束符號、padding、label 的 $-100$（2.4 節）。
+  \item 比較 float16 與 bfloat16 的範圍與精度（第 5 節）。
+  \item 在 CPU 上跑一個迷你預訓練並生成文字（第 9 節）。
+  \item 驗證「中斷後續訓」與「不中斷」的 loss 完全相同（第 7 節、10.5 節）。
+  \item 用 $6ND$ 估算運算量（第 8 節）。
+\end{enumerate}
+
+\section{習題}
+\begin{enumerate}
+  \item 為什麼預訓練不需要人工標註？「題目」和「答案」各是什麼？
+  \item 用 Kaplan 的冪律 $\alpha_N=0.076$：參數變 100 倍，loss 變成原本的幾倍？
+  \item 照 Chinchilla 的 20 倍法則，一個 1B 參數的模型需要多少 token？用 $6ND$ 算需要多少 FLOPs？
+  \item 在 3.2 節的推導裡，如果 $\alpha=\beta$，$N_{\text{opt}}$ 和 $D_{\text{opt}}$ 各跟 $C$ 的幾次方成正比？
+  \item 在 bfloat16 裡，$256+1$ 等於多少？（提示：256 附近的間距是 $256\times2^{-7}$；剛好落在兩個數正中間時，取尾數為偶數的那一個。）這對「在 bfloat16 裡累加很多個小數」有什麼啟示？
+  \item float16 最小的次正規數約 $6\times10^{-8}$、最小的正規數約 $6\times10^{-5}$。如果梯度大約是 $10^{-9}$，loss scaling 的 $s$ 至少要多大才不會下溢成 0？要多大才能落在精度較好的正規數範圍？
+  \item 一個 1B 參數的模型用 AdamW 訓練，參數、梯度、optimizer 狀態共要多少記憶體？用 8 張卡做 ZeRO-3 呢？
+  \item 第 36 行如果忘了除以 \code{accumulation\_steps}，會發生什麼事？（提示：梯度整體放大 8 倍時，AdamW 的更新量 $m/\sqrt v$ 會怎樣？梯度裁剪的效果又會怎樣？第 51 行印出的 loss 呢？）
+  \item loss 從 3.0 降到 2.5，困惑度從多少降到多少？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Kaplan et al., \emph{Scaling Laws for Neural Language Models}, 2020.
+  \item Hoffmann et al., \emph{Training Compute-Optimal Large Language Models}（Chinchilla）, 2022.
+  \item Brown et al., \emph{Language Models are Few-Shot Learners}（GPT-3）, 2020.
+  \item Lee et al., \emph{Deduplicating Training Data Makes Language Models Better}, 2022；Penedo et al., \emph{The FineWeb Datasets}, 2024.——預訓練資料的清理。
+  \item Micikevicius et al., \emph{Mixed Precision Training}, 2018.
+  \item Loshchilov \& Hutter, \emph{Decoupled Weight Decay Regularization}（AdamW）, 2019.
+  \item Rajbhandari et al., \emph{ZeRO: Memory Optimizations Toward Training Trillion Parameter Models}, 2020.
+  \item Shoeybi et al., \emph{Megatron-LM}, 2019；Huang et al., \emph{GPipe}, 2019.
+  \item McCandlish et al., \emph{An Empirical Model of Large-Batch Training}, 2018.
+\end{itemize}
+
+\end{document}

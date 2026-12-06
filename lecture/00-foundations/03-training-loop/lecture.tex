@@ -1,0 +1,382 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+
+\begin{document}
+\makelecturetitle{3}{nn.Module 與訓練迴圈}{把零件組成模型，再把模型訓練起來}{4 小時}
+
+\begin{goals}
+  \item 會用 \code{nn.Module} 寫一個模型：\code{\_\_init\_\_} 宣告零件、\code{forward} 接線
+  \item 知道 \code{nn.Linear} 在算什麼，以及為什麼它的權重 shape 是 \code{(out, in)}
+  \item 說得出為什麼需要激活函數，並讀懂 MiniMind 的 \code{FeedForward}（第 136–146 行）
+  \item 會用 \code{Dataset}、\code{DataLoader}、\code{optimizer} 寫出完整的訓練迴圈
+  \item 能把 \code{trainer/train\_pretrain.py} 的主迴圈逐行對應到「訓練五步驟」
+\end{goals}
+
+\textbf{搭配教材}：PyTorch 官方 60 分鐘入門的 \emph{Neural Networks} 一節（\emph{Training a Classifier} 可略讀）\\
+\small\url{https://docs.pytorch.org/tutorials/beginner/blitz/neural_networks_tutorial.html}\normalsize
+
+\section{從 15 行到一個「模型」}
+
+第 2 課 6.1 節那段梯度下降，參數只有 \code{w} 和 \code{b} 兩個，自己管理很容易。但 MiniMind 有 90 個參數 tensor，要手動 \code{requires\_grad}、手動更新、手動歸零、手動存檔，一定會出錯。PyTorch 提供三個抽象來接手這些雜事：
+
+\begin{center}
+\begin{tabularx}{\linewidth}{l X l}
+\toprule
+抽象 & 負責什麼 & MiniMind 對應 \\
+\midrule
+\code{nn.Module} & 裝參數、定義 forward、自動收集所有子模組的參數 & \code{model/model\_minimind.py} \\
+\code{torch.optim} & 根據 \code{.grad} 更新參數、歸零 & \code{optim.AdamW}（\code{train\_pretrain.py} 第 132 行） \\
+\code{Dataset} / \code{DataLoader} & 一筆一筆讀資料、打包成 batch & \code{dataset/lm\_dataset.py} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{\code{nn.Module}：PyTorch 的「module」}
+
+\begin{minted}{python}
+import torch
+from torch import nn
+
+class MLP(nn.Module):
+    def __init__(self, d_in, d_hidden, d_out):
+        super().__init__()                      # 一定要先呼叫
+        self.fc1 = nn.Linear(d_in, d_hidden)    # 宣告零件
+        self.act = nn.ReLU()
+        self.fc2 = nn.Linear(d_hidden, d_out)
+
+    def forward(self, x):                       # 定義資料怎麼流過零件
+        return self.fc2(self.act(self.fc1(x)))
+
+model = MLP(4, 16, 1)
+y = model(torch.randn(8, 4))      # 寫 model(x)，PyTorch 會幫你呼叫 forward(x)
+print(y.shape)                    # torch.Size([8, 1])
+\end{minted}
+
+規則只有兩條：
+\begin{enumerate}
+  \item 在 \code{\_\_init\_\_} 裡把子模組或參數\textbf{指定成 \code{self} 的屬性}，PyTorch 就會自動登記它們。
+  \item 在 \code{forward} 裡描述運算。呼叫時寫 \code{model(x)}，不要寫 \code{model.forward(x)}（前者還會做一些額外的處理，這裡不用管）。
+\end{enumerate}
+
+\begin{icbox}[nn.Module 就是 Verilog module]
+{\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
+\toprule
+Verilog & PyTorch \\
+\midrule
+\code{module MLP(...)} & \code{class MLP(nn.Module)} \\
+子模組實例化 \code{Linear u\_fc1 (...)} & \code{self.fc1 = nn.Linear(...)}（寫在 \code{\_\_init\_\_}） \\
+\code{assign} / 連線 & \code{forward} 裡的運算 \\
+階層路徑 \code{top.u\_core.u\_alu.r0} & 參數名稱 \code{model.layers.0.self\_attn.q\_proj.weight} \\
+\bottomrule
+\end{tabularx}}
+第 1 課那張參數表上的名字，就是 MiniMind 的階層路徑：\code{model}（\code{MiniMindModel}）底下的 \code{layers}（一個 \code{ModuleList}）第 \code{0} 個 block 的 \code{self\_attn} 子模組的 \code{q\_proj} 線性層的 \code{weight}。跟你在 netlist 裡找一顆 flip-flop 完全一樣。
+\end{icbox}
+
+\begin{minted}{python}
+for name, p in model.named_parameters():
+    print(name, tuple(p.shape))
+# fc1.weight (16, 4)
+# fc1.bias   (16,)
+# fc2.weight (1, 16)
+# fc2.bias   (1,)
+\end{minted}
+\code{model.parameters()} 會把所有子模組的參數一網打盡，之後交給 optimizer 就好。
+
+\section{\code{nn.Linear}：神經網路的主力}
+
+\code{nn.Linear(in\_features, out\_features)} 做的事是
+\[
+y = x W^{\mathsf T} + b,\qquad W\in\mathbb{R}^{\text{out}\times\text{in}},\ b\in\mathbb{R}^{\text{out}}
+\]
+就是第 1 課的矩陣乘法加偏移。輸入最後一維是 \code{in}，輸出最後一維變成 \code{out}，前面的維度照抄：\code{(B, T, in)} $\rightarrow$ \code{(B, T, out)}。
+
+\begin{warnbox}[權重的 shape 是 (out, in)，不是 (in, out)]
+PyTorch 把權重存成 \code{(out, in)}，計算時才轉置。所以 MiniMind 的 \code{k\_proj = nn.Linear(768, 384)}，它的 \code{weight.shape} 是 \code{(384, 768)}——這就是第 1 課參數表裡那個看起來「反過來」的 shape。
+\end{warnbox}
+
+MiniMind 的所有 \code{nn.Linear} 都加了 \code{bias=False}（例如第 100–103 行）。許多現代 LLM（例如 LLaMA 系列）都拿掉了大部分的偏移項：實務上對效果影響很小，參數更少、結構更簡單。
+
+\subsection{參數量怎麼算}
+一個 \code{nn.Linear(in, out)} 有 $\text{in}\times\text{out}$ 個權重，加上 \code{out} 個偏移（如果有）。算一下 MiniMind 一層的 attention：
+\[
+\underbrace{768\times768}_{q} + \underbrace{768\times384}_{k} + \underbrace{768\times384}_{v} + \underbrace{768\times768}_{o} = 1{,}769{,}472
+\]
+這就是第 1 課提到的「63.9M 參數」的來源之一。你在 lab 裡會把整個模型的參數量從頭算到尾。
+
+\section{參數 vs. buffer}
+
+模組裡的 tensor 有兩種身分：
+\begin{itemize}
+  \item \textbf{參數}（\code{nn.Parameter}）：會被訓練。\code{requires\_grad=True}，會出現在 \code{parameters()} 裡、交給 optimizer 更新。例：RMSNorm 的 \code{self.weight = nn.Parameter(torch.ones(dim))}（第 54 行）。
+  \item \textbf{buffer}（\code{register\_buffer}）：跟著模型走（會一起 \code{.to(device)}），但\textbf{不訓練}。例：RoPE 位置編碼的 cos/sin 表，第 211–212 行：
+\begin{minted}{python}
+self.register_buffer("freqs_cos", freqs_cos, persistent=False)
+\end{minted}
+  \code{persistent=False} 代表存檔時不存它——反正每次都能重新算出來。
+\end{itemize}
+
+\begin{icbox}[parameter = 可寫暫存器，buffer = ROM 常數表]
+參數像 CSR 暫存器，訓練時會一直被寫入新值；buffer 像晶片裡的 sin/cos 查表 ROM，內容固定，只是要跟著電路一起放到正確的位置。
+\end{icbox}
+
+\section{激活函數：為什麼不能只疊 Linear}
+
+把兩個線性層直接接起來：
+\[
+(xW_1^{\mathsf T})W_2^{\mathsf T} = x\,(W_2W_1)^{\mathsf T}
+\]
+結果還是\textbf{一個}線性層（有偏移項時也一樣，只是多一個常數）。疊一百層也一樣，表達能力跟一層沒差別——永遠只能表達線性關係，畫不出彎曲的決策邊界。
+
+解法是在中間插入一個\textbf{非線性}函數，叫激活函數：
+\begin{itemize}
+  \item \textbf{ReLU}：$\max(0, x)$。負的砍成 0，正的照放。
+  \item \textbf{SiLU}：$x\cdot\sigma(x)$，其中 $\sigma(x)=1/(1+e^{-x})$。長得像平滑版的 ReLU。MiniMind 用的就是它（\code{hidden\_act='silu'}，第 25 行）。
+\end{itemize}
+\textbf{非線性能做什麼？}用 ReLU 疊出一個「小山丘」：$h(x)=\max(0,x)-2\max(0,x-1)+\max(0,x-2)$。手算：$h(0)=0$、$h(1)=1$、$h(2)=0$、$h(3)=3-4+1=0$——一個在 $x=1$ 隆起的三角形。很多個這樣的小山丘，高低、位置各不同，加起來就能拼出任意形狀的曲線。
+
+\begin{histbox}[萬能近似定理]
+Cybenko（1989）與 Hornik（1991）證明：只要中間層的神經元夠多，\textbf{一層}非線性隱藏層的網路就能在一個有界的範圍內，以任意精度逼近任何連續函數。這保證了「神經網路原則上什麼都學得會」。但「夠多」可能是天文數字；實務上\textbf{加深}（疊很多層）往往比加寬有效率得多。「深度」學習的「深」，指的就是疊很多層。
+\end{histbox}
+
+
+\begin{icbox}[沒有非線性就沒有邏輯]
+只用線性元件（電阻、理想放大器）組不出任何數位邏輯，因為線性系統只能做加權相加。有了非線性的電晶體開關，才能做出 AND/OR 和比較器。激活函數就是神經網路裡的「開關」，讓它能表達「如果……就……」這種判斷。
+\end{icbox}
+
+\begin{mmbox}[讀懂 FeedForward（第 136–146 行）]
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=136]{python}
+class FeedForward(nn.Module):
+    def __init__(self, config: MiniMindConfig, intermediate_size: int = None):
+        super().__init__()
+        intermediate_size = intermediate_size or config.intermediate_size
+        self.gate_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, config.hidden_size, bias=False)
+        self.up_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
+        self.act_fn = ACT2FN[config.hidden_act]
+
+    def forward(self, x):
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+\end{minted}
+你現在每一行都看得懂了。設 \code{x} 是 \code{(B, T, 768)}，\code{intermediate\_size = 2432}：
+\begin{itemize}
+  \item \code{gate\_proj(x)}、\code{up\_proj(x)}：各自把 768 維展開成 2432 維。
+  \item \code{act\_fn(gate) * up}：gate 經過 SiLU 之後，\textbf{逐元素}乘上 up。gate 像是「閥門」，決定 up 的每一維放行多少。這個結構叫 \textbf{SwiGLU}。
+  \item \code{down\_proj}：再壓回 768 維。
+\end{itemize}
+「先展開、做非線性、再壓回」是 Transformer 每一層 FFN 的固定套路。第 26 行的 \code{intermediate\_size = ceil(768·π/64)·64 = 2432}，大約是 hidden size 的 3.2 倍。
+\end{mmbox}
+
+\section{初始化：一開始的亂數要多大}
+參數一開始是亂數（第 1 課），但亂數的\textbf{大小}很重要。看一個線性層的一個輸出 $y=\sum_{i=1}^{n}w_ix_i$（$n$ 個輸入）。如果 $w_i$、$x_i$ 獨立、平均 0：
+\[
+\mathrm{Var}(y)=n\cdot\mathrm{Var}(w)\cdot\mathrm{Var}(x)
+\]
+（推導：$w$、$x$ 獨立且平均 0，所以 $\mathrm{Var}(wx)=\mathbb{E}[w^2]\mathbb{E}[x^2]=\mathrm{Var}(w)\mathrm{Var}(x)$；$n$ 項獨立相加，變異數也相加。）
+\begin{itemize}
+  \item $\mathrm{Var}(w)$ 太大：每過一層，變異數放大 $n\mathrm{Var}(w)$ 倍，幾十層後爆掉。
+  \item 太小：一層層縮小到幾乎是 0，梯度也跟著消失。
+  \item 剛好 $\mathrm{Var}(w)=1/n$：每層的大小維持不變。
+\end{itemize}
+這就是 LeCun 初始化（$1/n$）的想法；Xavier 初始化（Glorot \& Bengio, 2010）取輸入、輸出維度的平均 $2/(n_{\text{in}}+n_{\text{out}})$，He 初始化（2015）針對 ReLU 用 $2/n$。MiniMind 的 $n=768$，$1/\sqrt{768}\approx0.036$；它沿用 GPT-2 的做法，用標準差 0.02 的常態分布（第 5 課），同一個數量級。norm 的權重則初始化為 1。
+
+\section{容器：\code{nn.ModuleList} 與 \code{nn.Sequential}}
+
+要放「很多層」時，不能用普通的 Python list——PyTorch 看不到 list 裡的模組，參數就不會被登記。要用：
+\begin{itemize}
+  \item \code{nn.Sequential(a, b, c)}：串成一條，\code{forward} 自動依序執行。
+  \item \code{nn.ModuleList([...])}：只負責登記，怎麼呼叫由你在 \code{forward} 裡寫。
+\end{itemize}
+
+\begin{mmbox}[第 208 行與第 226 行]
+\begin{minted}{python}
+self.layers = nn.ModuleList([MiniMindBlock(l, config) for l in range(self.num_hidden_layers)])
+...
+for layer, past_key_value in zip(self.layers, past_key_values):
+    hidden_states, present = layer(hidden_states, position_embeddings, ...)
+\end{minted}
+8 個 block 放在 \code{ModuleList} 裡，\code{forward} 用 for 迴圈一層一層跑。這裡不能用 \code{Sequential}：\code{Sequential} 只會把上一層的單一輸出直接丟給下一層，但每個 block 除了 \code{hidden\_states}，還要額外傳入位置編碼和 KV cache，而且回傳的是兩個值。
+\end{mmbox}
+
+\section{Loss 函數}
+
+\begin{itemize}
+  \item \textbf{均方誤差} \code{F.mse\_loss(pred, target)}：預測連續數值時用（第 2 課的直線擬合）。
+  \item \textbf{交叉熵} \code{F.cross\_entropy(logits, target)}：做分類時用——從 $K$ 個類別中選一個。LLM 預測下一個字，就是從 6400 個字中選一個，所以 MiniMind 用交叉熵（第 257 行）。第 4 課會詳細推導。
+\end{itemize}
+
+\section{Optimizer：把「更新參數」交出去}
+
+\begin{minted}{python}
+optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+...
+loss.backward()
+optimizer.step()        # 對每個參數做 p -= lr * p.grad
+optimizer.zero_grad()   # 清掉每個參數的 .grad（新版 PyTorch 預設直接設成 None）
+\end{minted}
+\code{SGD} 就是第 2 課手寫的那條更新公式。實務上幾乎都用 \textbf{AdamW}，MiniMind 也是（\code{train\_pretrain.py} 第 132 行）。它多做了三件事：
+\begin{itemize}
+  \item \textbf{動量}：記住過去梯度的平均方向，不會被單一 batch 的雜訊帶偏。
+  \item \textbf{每個參數自己的步伐}：記住每個參數梯度平方的平均，更新時除以它的平方根（均方根）。結果是：不管一個參數的梯度一直很大還是一直很小，它每一步的更新量都接近學習率 $\eta$——換句話說，梯度大的參數「有效學習率」小、梯度小的有效學習率大。不同層、不同參數的梯度尺度可以差好幾個數量級，這點非常有用。
+  \item \textbf{權重衰減}（weight decay）：每一步把參數往 0 拉一點點，防止數值長得太大。AdamW 的 W 指的是「把權重衰減跟梯度更新\textbf{分開}（decoupled）處理」，這是它跟舊版 Adam 加權重衰減的差別。PyTorch 預設的衰減係數是 0.01。
+\end{itemize}
+
+\begin{derivbox}[Adam 的公式]
+Kingma \& Ba（2015）的 Adam，對每個參數維護兩個移動平均（$g$ 是這一步的梯度，$t$ 是第幾步）：
+\[
+m_t=\beta_1m_{t-1}+(1-\beta_1)g,\qquad v_t=\beta_2v_{t-1}+(1-\beta_2)g^2
+\]
+這叫指數移動平均：舊的平均打 9 折、新的梯度占 1 成，大約等於最近 10 步的平均（$\beta_2$ 則約 1000 步）。$m$ 是梯度的平均（動量），$v$ 是梯度平方的平均（大小）。預設 $\beta_1=0.9$、$\beta_2=0.999$。因為 $m_0=v_0=0$，前幾步的平均會偏向 0，所以要修正：$\hat m_t=m_t/(1-\beta_1^t)$、$\hat v_t=v_t/(1-\beta_2^t)$。更新量是
+\[
+\theta\leftarrow\theta-\eta\,\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}
+\]
+\textbf{手算第一步}：$g=0.5$。$m_1=0.1\times0.5=0.05$、$v_1=0.001\times0.25=0.00025$；修正後 $\hat m_1=0.05/0.1=0.5$、$\hat v_1=0.00025/0.001=0.25$；更新量 $=\eta\times0.5/\sqrt{0.25}=\eta$。換成 $g=50$ 也一樣是 $\eta$——這就是「每一步大約走 $\eta$」的由來（前提是梯度方向穩定；梯度正負亂跳時，$m$ 互相抵消，步伐會變小）。舊的做法是把 $\lambda\theta$ 加進梯度 $g$，結果它也會被 $\sqrt v$ 除掉，衰減效果因參數而異；AdamW（Loshchilov \& Hutter, 2019）改成直接從 $\theta$ 減掉 $\eta\lambda\theta$（$\lambda$ 是權重衰減係數），跟上面的梯度更新分開。
+\end{derivbox}
+代價是記憶體：AdamW 對每個參數要多存兩個數（梯度的移動平均、梯度平方的移動平均），所以光是「參數 + 梯度 + 2 份 optimizer 狀態」就是參數本身的 4 倍左右——這還沒算 forward 時暫存的中間結果（activation）。
+
+\section{Dataset 與 DataLoader}
+
+\code{Dataset} 只要實作兩個方法：
+\begin{minted}{python}
+from torch.utils.data import Dataset, DataLoader
+
+class MyDataset(Dataset):
+    def __init__(self, xs, ys):
+        self.xs, self.ys = xs, ys
+    def __len__(self):                 # 總共幾筆
+        return len(self.xs)
+    def __getitem__(self, i):          # 第 i 筆長什麼樣
+        return self.xs[i], self.ys[i]
+
+loader = DataLoader(MyDataset(xs, ys), batch_size=32, shuffle=True)
+for xb, yb in loader:                  # 每次吐出一個 batch：xb 是 (32, ...)
+    ...
+\end{minted}
+\code{DataLoader} 負責打亂順序、把 32 筆 \code{\_\_getitem\_\_} 的結果疊成一個 batch tensor，還可以開多個 worker 平行讀檔。
+
+\begin{mmbox}[PretrainDataset（\code{dataset/lm\_dataset.py} 第 40–58 行）]
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=47]{python}
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        sample = self.samples[index]
+        tokens = self.tokenizer(str(sample['text']), add_special_tokens=False, max_length=self.max_length - 2, truncation=True).input_ids
+        tokens = [self.tokenizer.bos_token_id] + tokens + [self.tokenizer.eos_token_id]
+        input_ids = tokens + [self.tokenizer.pad_token_id] * (self.max_length - len(tokens))
+        input_ids = torch.tensor(input_ids, dtype=torch.long)
+        labels = input_ids.clone()
+        labels[input_ids == self.tokenizer.pad_token_id] = -100
+        return input_ids, labels
+\end{minted}
+結構跟上面的 \code{MyDataset} 一模一樣。\code{\_\_getitem\_\_} 把第 \code{index} 篇文章轉成 token 編號（第 4 課）、前後加上開始/結束記號、補 padding 到固定長度（類別預設 512，pretrain 時傳入的是 \code{max\_seq\_len=340}），最後回傳 \code{(input\_ids, labels)} 兩個長度 340 的 tensor。\code{DataLoader} 疊 32 筆之後，就得到第 1 課說的 \code{(B, T) = (32, 340)}。
+\end{mmbox}
+
+\section{訓練迴圈：五個步驟}
+
+所有神經網路的訓練迴圈都長這樣：
+\begin{minted}{python}
+model = MLP(...)
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+for epoch in range(num_epochs):            # 整份資料跑幾遍
+    for xb, yb in loader:                  # 每次一個 batch
+        pred = model(xb)                   # (1) forward
+        loss = F.mse_loss(pred, yb)        # (2) 算 loss
+        loss.backward()                    # (3) backward
+        optimizer.step()                   # (4) 更新參數
+        optimizer.zero_grad()              # (5) 梯度歸零
+\end{minted}
+
+\begin{mmbox}[train\_pretrain.py 的主迴圈，逐行對照]
+\begin{center}\small
+\begin{tabularx}{\linewidth}{c l X}
+\toprule
+步驟 & MiniMind（行號） & 多出來的東西 \\
+\midrule
+資料 & 26–28 \code{for step, (input\_ids, labels) in enumerate(loader)} & 搬到 GPU \\
+— & 29–31 \code{lr = get\_lr(...)} & 學習率排程（第 2 課） \\
+(1) (2) & 33–36 \code{res = model(input\_ids, labels=labels)} & 模型內部直接算好 loss；混合精度 \code{autocast}；除以累積步數 \\
+(3) & 38 \code{scaler.scale(loss).backward()} & \code{scaler} 是 float16 防止梯度下溢用的，bfloat16 時不作用 \\
+(4) & 40–45 \code{scaler.step(optimizer)} & 每 8 步才更新（梯度累積）、更新前先裁剪梯度 \\
+(5) & 47 \code{optimizer.zero\_grad(set\_to\_none=True)} & \code{set\_to\_none} 直接把 \code{.grad} 設成 None，比填 0 更省 \\
+紀錄 & 49–57 \code{Logger(...)} & 印出 loss 和學習率 \\
+存檔 & 59–69 \code{torch.save(...)} & 見下一節 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+扣掉這些工程細節，骨架就是上面那五步。\textbf{你現在已經能讀懂 MiniMind 的訓練程式了。}
+\end{mmbox}
+
+\section{過擬合與驗證集}
+模型可能把訓練資料「背」起來，而不是學到規律：訓練資料上 loss 很低，沒看過的資料上卻表現很差，叫\textbf{過擬合}（overfitting）。參數越多、資料越少，越容易發生。
+
+檢查的方法：把資料留一小部分（例如 10\%）完全不拿來訓練，叫\textbf{驗證集}（validation set）。訓練中定期在驗證集上算 loss：如果訓練 loss 還在下降、驗證 loss 卻開始回升，就是開始背答案了。這時停下來、保留驗證 loss 最低的那一版，叫 \textbf{early stopping}。第 4、5 課的 lab 都會用到。
+
+\section{\code{train()} / \code{eval()} 與存檔}
+
+\subsection{兩種模式}
+有些層在訓練和推理時行為不同，最典型的是 \code{Dropout}：訓練時隨機把比例 $p$ 的數值設成 0，並把剩下的放大 $1/(1-p)$ 倍讓平均值不變（目的是防止模型過度依賴少數特徵、死背資料）；推理時則什麼都不做。MiniMind 預設 \code{dropout=0.0}（第 17 行），所以實際上沒有作用。用 \code{model.train()} / \code{model.eval()} 切換。MiniMind 存檔前切到 \code{eval()}、存完再切回 \code{train()}（第 60、68 行）。注意：\code{eval()} \emph{不會}關掉梯度計算，那是 \code{no\_grad} 的工作（第 2 課）。
+
+\subsection{存檔與讀檔}
+模型的所有參數（以及需要保存的 buffer）可以用 \code{state\_dict()} 取出，是一個「名稱 → tensor」的字典：
+\begin{minted}{python}
+torch.save(model.state_dict(), "ckpt.pth")              # 存
+model.load_state_dict(torch.load("ckpt.pth"))            # 讀（模型結構要一樣）
+\end{minted}
+MiniMind 第 65–66 行存檔時順便把每個 tensor 轉成 \code{half()}（16 bit）並搬回 CPU，檔案小一半。讀檔在 \code{trainer/trainer\_utils.py} 第 151–152 行：先建一個同樣結構、隨機初始化的模型（第 146 行），再 \code{load\_state\_dict} 把數字填進去。所謂「下載預訓練權重」，下載的就是這份字典。
+
+\section{小結}
+\begin{itemize}
+  \item \code{nn.Module}：\code{\_\_init\_\_} 宣告零件、\code{forward} 接線；參數名稱就是階層路徑。
+  \item \code{nn.Linear(in, out)} 算 $xW^{\mathsf T}+b$，權重 shape 是 \code{(out, in)}，參數量 $\text{in}\times\text{out}$。
+  \item 沒有激活函數，疊再多層也只是一層線性；MiniMind 用 SiLU 搭配 SwiGLU 結構。
+  \item 參數會被訓練，buffer 不會；多層要用 \code{ModuleList}/\code{Sequential} 裝。
+  \item 訓練五步驟：forward → loss → backward → step → zero\_grad。MiniMind 的訓練迴圈只是在這五步上加了排程、混合精度、累積、裁剪、紀錄、存檔。
+\end{itemize}
+
+\begin{trybox}[接下來]
+\code{lab.ipynb} 共 7 題：手刻 Linear 並跟 \code{nn.Linear} 比對、親手算 MiniMind 的參數量、驗證「線性疊線性還是線性」、寫 MLP 擬合曲線、SGD vs AdamW、存讀檔，最後手寫 SwiGLU 跟 MiniMind 的 \code{FeedForward} 比對。
+\end{trybox}
+
+
+\section{對照 MiniMind 程式碼}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 出現在哪裡 \\
+\midrule
+\code{nn.Module}、\code{forward} & \code{model\_minimind.py} 50、91、136、183、201、239 & 每個元件都是一個 Module \\
+\code{nn.Linear}（無偏移） & 100–103、140–142、246 & attention、FFN、\code{lm\_head} \\
+激活函數 SiLU & 25、143、146 & SwiGLU \\
+參數 vs buffer & 54；211–212 & RMSNorm 權重；RoPE 的 cos/sin 表 \\
+\code{nn.ModuleList} & 208 & 8 個 block \\
+初始化（標準差 0.02） & 248 & \code{post\_init()}；0.02 是 transformers 的預設值，不寫在 MiniMind 原始碼裡 \\
+AdamW & \code{train\_pretrain.py} 132 & \\
+Dataset & \code{lm\_dataset.py} 40–58 & \code{PretrainDataset} \\
+訓練五步驟 & \code{train\_pretrain.py} 33–47 & \\
+存檔 & 59–69 & \code{state\_dict()}、\code{.half()} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{習題}
+\begin{enumerate}
+  \item \code{nn.Linear(768, 2432, bias=False)} 有幾個參數？權重的 shape 是什麼？
+  \item 證明兩個沒有激活函數的線性層（含偏移項）疊起來，仍然等於一個線性層。
+  \item 手算 $h(x)=\max(0,x)-2\max(0,x-1)+\max(0,x-2)$ 在 $x=0.5$、$1.5$ 的值，畫出它的形狀。
+  \item Adam 的第一步，如果 $g=-0.01$，更新量是多少？（忽略 $\epsilon$。）
+  \item 如果不做 bias correction，Adam 第一步的更新量是多少？為什麼會太大？（提示：$m$ 被低估 10 倍，$\sqrt v$ 被低估約 31.6 倍。）
+  \item 一個輸入維度 2432 的線性層，依 $\mathrm{Var}(w)=1/n$，初始化的標準差該是多少？
+  \item 為什麼驗證集的資料不能拿來訓練？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item PyTorch 官方教學 \emph{Neural Networks} 與 \emph{Training a Classifier}。
+  \item Kingma \& Ba, \emph{Adam: A Method for Stochastic Optimization}, 2015；Loshchilov \& Hutter, \emph{Decoupled Weight Decay Regularization}, 2019.
+  \item Glorot \& Bengio, \emph{Understanding the Difficulty of Training Deep Feedforward Neural Networks}, 2010.
+  \item Cybenko, \emph{Approximation by Superpositions of a Sigmoidal Function}, 1989.
+\end{itemize}
+
+\end{document}

@@ -1,0 +1,419 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+\renewcommand{\lecturechapter}{第 2 章 讀懂模型}
+
+\begin{document}
+\makelecturetitle{8}{讓 Attention 又快又省}{KV cache 的代價、MQA／GQA／MLA、QK-Norm、FlashAttention}{6–8 小時}
+
+\begin{goals}
+  \item 說得出 attention 在訓練與生成時，各自的瓶頸是「運算」還是「搬資料」，以及什麼是運算強度
+  \item 會算 KV cache 的大小，理解為什麼它是生成時的主要負擔
+  \item 理解 MQA、GQA、MLA 三種縮小 KV cache 的方法，以及各自的代價
+  \item 知道 QK-Norm 在解決什麼不穩定的問題
+  \item 推導 online softmax，並理解 FlashAttention 為什麼「沒有少算，卻快很多」
+  \item 把 MiniMind 的 attention forward 與 \code{logits\_to\_keep} 逐行對應到本課的每個概念（block 與整個模型的 forward 見第 5 課第 9 節）
+\end{goals}
+
+\textbf{先修}：第 5 課（多頭 attention、因果遮罩、$\sqrt d$）、第 6 課（生成迴圈與 KV cache）、第 7 課（RoPE）。數學上只需要指數函數的性質 $e^{a}e^{b}=e^{a+b}$ 與矩陣的形狀。
+
+\section{問題：attention 貴在哪裡}
+
+第 5 課的 attention 公式很漂亮：$\mathrm{softmax}(QK^{\mathsf T}/\sqrt d+M)V$。但把它真的跑在 GPU 上，會遇到三種不同的成本：
+\begin{enumerate}
+  \item \textbf{運算量}：分數表是 $T\times T$，運算跟長度的平方成正比（第 5 課 6.3 節）。
+  \item \textbf{記憶體讀寫}：$T\times T$ 的分數表要寫進 GPU 的記憶體、再讀出來做 softmax、再寫回去、再讀出來乘 $V$。長度 8000 時，一個頭的分數表就有 6400 萬個數，用 16 位元存是 128 MB；8 個頭、8 層就是 8 GB。
+  \item \textbf{KV cache}：生成時，每一層都要存所有舊位置的 $K$、$V$（第 6 課），它跟長度和同時服務的使用者數成正比，在長文字、多人同時使用時，可能跟模型本身一樣大甚至更大。
+\end{enumerate}
+本課的每一個技巧，都是在對付其中一種成本。先建立一個觀念：GPU 上的瓶頸常常不是「算」，而是「搬」。
+
+\subsection{運算 vs 搬資料}
+\textbf{一句話}：GPU 算得非常快，但從記憶體拿資料相對慢；如果每拿一個數只算一兩下，GPU 大部分時間都在等資料。
+
+GPU 的記憶體分兩層，IC 背景的你一定熟悉：
+\begin{itemize}
+  \item \textbf{HBM}（高頻寬記憶體，就是常說的「顯示卡記憶體」）：容量大（數十 GB），頻寬以 A100 為例約每秒 1.5–2 TB（更新的 H100 約 3.35 TB）。
+  \item \textbf{SRAM}（晶片上的快取與暫存）：容量小（每個運算單元只有一兩百 KB，整顆晶片加起來約數十 MB），但頻寬高一個數量級以上。
+\end{itemize}
+以 A100 為例，每秒約可做 $3\times10^{14}$ 次 16 位元浮點運算，HBM 頻寬約每秒 $2\times10^{12}$ 位元組。兩者相除：\textbf{每從 HBM 拿 1 個位元組，要做約 150 次運算，GPU 才不會閒著}。「每個位元組做幾次運算」叫\textbf{運算強度}（arithmetic intensity）。運算強度低的工作叫 \textbf{memory-bound}（卡在搬資料），高的叫 \textbf{compute-bound}（卡在算）。
+
+\begin{icbox}[Roofline 與 memory wall]
+（kernel：GPU 上一次執行的一支程式；tiling：把大矩陣切成小塊，一塊一塊搬進 SRAM 處理。）這就是計算機結構裡的 roofline model 與 memory wall。一個 kernel 的效能上限是 $\min(\text{峰值運算},\ \text{頻寬}\times\text{運算強度})$。要提高效能，要嘛減少搬運（提高資料重用，例如 tiling 到 SRAM），要嘛減少要搬的資料量（例如壓縮 KV cache）。本課的 FlashAttention 是前者，GQA／MLA 是後者。
+\end{icbox}
+
+\textbf{訓練時}：一次處理很多句、每句幾百個 token，大矩陣乘法的每個權重被重複使用上萬次，運算強度很高，是 compute-bound。但標準 attention 裡的 softmax 那一步，每讀一個數只做幾次運算，是 memory-bound（第 5 節）。
+
+\subsection{生成時：每產生一個字，要把整個模型搬一遍}
+生成時（第 6 課），每一步只有 1 個新的字要算（batch 為 1 時）。每個權重從 HBM 讀出來，只跟這 1 個字的向量做一次乘加——2 次運算、搬 2 個位元組（16 位元），運算強度只有 1，遠低於 150。
+
+\textbf{手算}：MiniMind 有 6391 萬個參數，16 位元共約 128 MB。每生成一個字都要把這 128 MB 從 HBM 讀一遍；頻寬 2 TB/s 時至少要 $128\times10^6/2\times10^{12}=64$ 微秒。也就是說，不管 GPU 算得多快，單一句話每秒最多生成約 1.6 萬個字——上限由\textbf{頻寬}決定。
+
+除了權重，每一步還要把整個 KV cache 讀一遍（新的 query 要跟所有舊的 key 比對、混合所有舊的 value）。文字越長，KV cache 越大，每一步要搬的越多。同時服務很多使用者（batch 變大）可以讓權重被重複使用、提高運算強度，但\textbf{每個使用者的 KV cache 各是各的}，無法共用——在長文字或多人同時使用時，它就成了生成時最主要的負擔。（以 MiniMind 為例，12 KB／token 的 cache 要累積到約 1 萬個 token，才追得上 128 MB 的權重。）
+
+\section{KV cache 有多大}
+
+\textbf{一句話}：每一層、每個 KV 頭、每個位置，都要存一個 $K$ 向量和一個 $V$ 向量。
+
+\[
+\text{每個 token 的 KV cache}=2\times L\times H_{kv}\times d_h\times\text{每個數的位元組數}
+\]
+$2$ 是 $K$ 和 $V$ 兩份，$L$ 是層數（注意：第 7 課 YaRN 的 $L$ 是訓練長度，這裡是層數），$H_{kv}$ 是 K/V 的頭數，$d_h$ 是每個頭的維度。
+
+\textbf{MiniMind}：$2\times8\times4\times96\times2=12{,}288$ 位元組，約 12 KB／token。
+
+\textbf{大模型的例子}：LLaMA-2-70B 有 80 層、64 個 Q 頭、$d_h=128$。如果每個 Q 頭都有自己的 K/V（$H_{kv}=64$）：
+\[
+2\times80\times64\times128\times2=2{,}621{,}440\ \text{位元組}\approx2.6\ \text{MB／token}
+\]
+一段 4096 個 token 的對話就要約 10.7 GB；同時服務 10 個人就是 107 GB——比模型權重（70B 參數 $\times$ 2 位元組 = 140 GB）差不了多少。LLaMA-2-70B 實際用的是 $H_{kv}=8$（下一節的 GQA），每 token 只要約 320 KB，4096 個 token 約 1.3 GB，省了 8 倍。
+
+\section{縮小 KV cache：MQA、GQA、MLA}
+
+\subsection{MQA：所有頭共用一組 K、V}
+\textbf{一句話}：每個頭仍然有自己的問題（Q），但大家共用同一份標籤（K）和內容（V）。
+
+Shazeer（2019）在論文〈Fast Transformer Decoding: One Write-Head is All You Need〉提出 \textbf{Multi-Query Attention}（MQA）：$H$ 個 Q 頭，只有 1 個 K 頭和 1 個 V 頭。KV cache 直接變成 $1/H$。
+
+用第 5 課的圖書館比喻：所有頭面對的本來就是同一批書（同一段文字），差別在標籤和摘要（K、V）。MHA 是每個人替同一批書各寫一套自己的標籤和摘要；MQA 是大家共用一套標籤和摘要，每個人帶著不同的問題（Q）去查。每個人仍然算出自己的注意力權重。
+
+代價：K、V 的「表達力」變少了。實驗上 MQA 品質會略微下降，訓練有時也比較不穩定。
+
+\subsection{GQA：分組共用}
+\textbf{一句話}：介於兩者之間——把 Q 頭分成幾組，每組共用一份 K、V。
+
+Ainslie 等（2023）提出 \textbf{Grouped-Query Attention}（GQA）：$H$ 個 Q 頭分成 $G$ 組，每組共用一組 K/V。$G=H$ 就是標準多頭（MHA），$G=1$ 就是 MQA。
+
+\begin{center}
+\begin{tikzpicture}[font=\footnotesize\sffamily,
+  qh/.style={draw,fill=accent!20,minimum width=5mm,minimum height=5mm,inner sep=0},
+  kh/.style={draw,fill=mmfr!25,minimum width=5mm,minimum height=5mm,inner sep=0}]
+  \foreach \name/\x/\nkv [count=\c] in {MHA（8 組 KV）/0/8, GQA（4 組，MiniMind）/5.2/4, MQA（1 組 KV）/10.4/1} {
+    \node at (\x+1.75,1.6) {\name};
+    \foreach \i in {0,...,7} \node[qh] (q\c\i) at (\x+\i*0.5,0.9) {};
+    \pgfmathtruncatemacro{\grp}{8/\nkv}
+    \pgfmathtruncatemacro{\last}{\nkv-1}
+    \foreach \j in {0,...,\last} {
+      \pgfmathsetmacro{\cx}{\x + (\j*\grp + (\grp-1)/2)*0.5}
+      \node[kh] (k\c\j) at (\cx,0) {};
+    }
+    \foreach \i in {0,...,7} {
+      \pgfmathtruncatemacro{\j}{\i/\grp}
+      \draw[gray] (q\c\i.south) -- (k\c\j.north);
+    }
+  }
+  \node[qh,label=right:Q 頭] at (0,-0.8) {};
+  \node[kh,label=right:K/V 頭] at (2,-0.8) {};
+\end{tikzpicture}
+\end{center}
+
+論文的兩個重點：
+\begin{itemize}
+  \item \textbf{品質接近 MHA、速度接近 MQA}：在他們的實驗裡（T5-XXL，Google 一個約 110 億參數的模型），8 組的 GQA 品質跟 MHA 差不多，推理速度跟 MQA 差不多。
+  \item \textbf{可以從現成的 MHA 模型改過來}：把同一組裡幾個頭的 K、V 投影矩陣\textbf{取平均}，合成一組，再用原本預訓練約 5\% 的運算量繼續訓練一下（他們稱為 uptraining），就能恢復品質。
+\end{itemize}
+LLaMA-2-70B、LLaMA-3、Qwen2 之後的模型，以及 MiniMind，都採用 GQA。
+
+\begin{center}\small
+\begin{tabular}{lccc}
+\toprule
+MiniMind 的尺寸 & MHA（8 組） & \textbf{GQA（4 組）} & MQA（1 組） \\
+\midrule
+每層 $W_K+W_V$ 參數 & $2\times768\times768$ & $2\times768\times384$ & $2\times768\times96$ \\
+全模型 $W_K+W_V$ 參數 & 9.44M & \textbf{4.72M} & 1.18M \\
+KV cache（16 位元）每 token & 24 KB & \textbf{12 KB} & 3 KB \\
+\bottomrule
+\end{tabular}
+\end{center}
+注意：\textbf{Q 的計算一點都沒少}，每個 Q 頭仍然算出自己的一張注意力權重表。省下的是 K、V 的投影參數與 KV cache。
+
+\begin{icbox}[GQA ≈ 共用 SRAM bank]
+8 個運算單元各自要查表。MHA 是每個單元配一塊自己的 SRAM；GQA 是每 2 個單元共用一塊（內容相同，各自用自己的位址去查）；MQA 是全部共用一塊。共用越多，面積（記憶體）越省，但每個單元能存的「專屬內容」越少。
+\end{icbox}
+
+\subsection{MLA：把 K、V 壓縮後再存}
+\textbf{一句話}：不存完整的 K、V，只存一個很短的「壓縮版」，用的時候再展開。
+
+DeepSeek-V2（2024）提出 \textbf{Multi-head Latent Attention}（MLA）。想法來自矩陣的\textbf{低秩分解}：一個大矩陣 $W$（$C\times n$）如果可以寫成兩個瘦矩陣的乘積 $W=W^{\text{down}}W^{\text{up}}$（$C\times r$ 乘 $r\times n$，$r$ 很小），那麼 $xW=(xW^{\text{down}})W^{\text{up}}$：先把 $x$ 壓到 $r$ 維，再展開。
+
+MLA 讓每個位置只算出一個短向量 $c=xW^{\text{down}}$（論文裡 $r=512$），\textbf{K 和 V 共用這同一個 $c$}，各自用自己的展開矩陣：$K=cW^{K,\text{up}}$、$V=cW^{V,\text{up}}$。KV cache 只存 $c$。
+
+\textbf{推理時根本不用展開。}看一個頭的分數（$q=xW_Q$，$k=cW^{K,\text{up}}$）：
+\[
+q\cdot k=(xW_Q)\big(cW^{K,\text{up}}\big)^{\mathsf T}=x\,\underbrace{\big(W_Q\,W^{K,\text{up}\,\mathsf T}\big)}_{\text{可以事先算好}}\,c^{\mathsf T}
+\]
+括號裡是兩個固定的權重矩陣相乘，可以預先合併成一個；同理 $W^{V,\text{up}}$ 可以合併進 $W_O$。所以推理時直接拿 $c$ 來算就好。
+
+\textbf{RoPE 卡住了。}有了 RoPE，$q$ 和 $k$ 要依位置旋轉（第 7 課）：$q\cdot k=x\,W_Q\,R_m R_n^{\mathsf T}\,W^{K,\text{up}\,\mathsf T}c^{\mathsf T}$。中間多了跟位置 $m$、$n$ 有關的 $R_mR_n^{\mathsf T}$，沒辦法事先算成一個固定矩陣。DeepSeek 的解法是：壓縮的部分\textbf{不加} RoPE，另外留一小段（64 維）專門帶 RoPE 的 key，兩部分的分數相加。這 64 維也要存進 cache。
+
+\textbf{手算}：DeepSeek-V2 有 128 個頭、每頭 128 維。MHA 每層每個 token 要存 $2\times128\times128=32768$ 個數；MLA 只存 $512+64=576$ 個，約 $1/57$。論文報告 KV cache 比他們前一代 67B 的模型減少約 93\%。
+
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,b/.style={draw,rounded corners=2pt,minimum height=6mm,align=center}]
+  \node[b] (x) at (0,0) {$x$};
+  \node[b,fill=warnbg] (c) at (3.2,0) {$c$（512 維）\\存進 cache};
+  \node[b] (k) at (7.2,0.7) {$K$};
+  \node[b] (v) at (7.2,-0.7) {$V$};
+  \node[b,fill=warnbg] (kr) at (3.2,-1.8) {RoPE key（64 維）\\存進 cache};
+  \draw[-{Stealth}] (x) -- node[above,font=\footnotesize]{$W^{\text{down}}$} (c);
+  \draw[-{Stealth}] (c.east) -- node[above,font=\footnotesize,sloped]{$W^{K,\text{up}}$} (k.west);
+  \draw[-{Stealth}] (c.east) -- node[below,font=\footnotesize,sloped]{$W^{V,\text{up}}$} (v.west);
+  \draw[-{Stealth}] (x.south) |- (kr.west);
+\end{tikzpicture}
+\end{center}
+
+MiniMind 沒有用 MLA，這裡只需要知道：縮小 KV cache 是近年架構設計的主軸之一，從「共用」（MQA／GQA）走到了「壓縮」（MLA）。
+
+\section{QK-Norm：管住分數的大小}
+
+\textbf{一句話}：算分數之前，先把每個頭的 $q$、$k$ 向量各自正規化，避免分數在訓練中失控地變大。
+
+第 5 課 3.6 節講過：分數太大，softmax 會變成「第一名全拿」，梯度消失。除以 $\sqrt d$ 只處理了「維度」造成的放大；但訓練過程中，$W_Q$、$W_K$ 的數值可能慢慢變大，讓 $q$、$k$ 的長度跟著變大，分數 $q\cdot k$ 又會失控。
+
+Dehghani 等人（2023）訓練 220 億參數的影像 Transformer（ViT-22B）時就遇到這個問題：訓練一段時間後，attention 的分數（softmax 之前的值；有些論文也叫 logits，但跟第 4 課 \code{lm\_head} 輸出的 logits 是兩回事）越來越大，權重表幾乎變成 one-hot，loss 突然發散。他們的解法是在算分數之前，對 $q$ 和 $k$ 各做一次 LayerNorm。更早 Henry 等人（2020）也提過類似的「QK 正規化」。近年的 OLMo 2（對整個 $q$、$k$ 投影做）、Qwen3 與 MiniMind（每個頭各自做）都採用了這個設計（用 RMSNorm）。
+
+\begin{derivbox}[QK-Norm 之後，分數有上限]
+對每個頭的 $q$ 做 RMSNorm（第 5 課 5.3 節），不考慮可學習權重 $\gamma$ 時，結果的均方根是 1：$\sqrt{\frac1d\sum_i q_i^2}=1$，所以 $\sum_i q_i^2=d$，長度 $|q|=\sqrt d$；$k$ 也一樣。由 $q\cdot k=|q||k|\cos\theta$ 且 $|\cos\theta|\le1$：
+\[
+\Big|\frac{q\cdot k}{\sqrt d}\Big|\le\frac{\sqrt d\cdot\sqrt d}{\sqrt d}=\sqrt d
+\]
+$d=96$ 時分數最多約 9.8。加上 $\gamma$ 之後上限變成跟 $\gamma$ 的大小有關，但 $\gamma$ 只有 96 個數，比整個 $W_Q$、$W_K$ 好控制得多。分數的大小從「被 $W_Q$、$W_K$ 的所有數值間接決定」，變成「由一組專門的 $\gamma$ 直接控制」。
+
+\textbf{有上限，還會飽和嗎？}上限 9.8 代表分數之間最多差約 20，仍然\textbf{可能}飽和；QK-Norm 保證的是分數「不會無止境地長大」。實際上，兩個方向隨機的向量 $\cos\theta$ 很小，分數的標準差約 1（lab 第 6 題實測：有 QK-Norm 約 0.99，拿掉則約 33），遠離上限。
+
+\textbf{手算}（$d=4$）：$q=(2,0,0,0)$，均方根 $\sqrt{4/4}=1$，RMSNorm 後仍是 $(2,0,0,0)$。如果 $W_Q$ 變大讓 $q$ 變成 $(20,0,0,0)$，均方根是 10，RMSNorm 後還是 $(2,0,0,0)$——$q$ 再怎麼被放大都沒用。
+\end{derivbox}
+
+\section{FlashAttention：沒有少算，卻快很多}
+
+\subsection{問題：分數表太大，搬來搬去}
+標準的 attention 實作分三步，每一步都是一個獨立的 GPU 程式（kernel）：
+\begin{enumerate}
+  \item $Z=QK^{\mathsf T}$：讀 $Q$、$K$，把 $T\times T$ 的 $Z$ \textbf{寫進 HBM}。
+  \item $P=\mathrm{softmax}(Z)$：\textbf{從 HBM 讀出} $Z$，算完再把 $T\times T$ 的 $P$ \textbf{寫回 HBM}。
+  \item $O=PV$：\textbf{從 HBM 讀出} $P$ 和 $V$，算出輸出。
+\end{enumerate}
+$T\times T$ 的表被寫了兩次、讀了兩次。softmax 每讀一個數只做幾次運算，運算強度很低，是 memory-bound。長度一大，大部分時間都花在搬這張表上。
+
+\textbf{想法}：能不能把三步合成一個 kernel，把 $Q$、$K$、$V$ 切成小塊搬進 SRAM，在 SRAM 裡算完分數、softmax、乘 $V$，只把最後的輸出寫回 HBM，\textbf{完全不在 HBM 留下 $T\times T$ 的表}？
+
+難處在 softmax：要算 $e^{z_j}/\sum_k e^{z_k}$，分母需要\textbf{整列}的分數。一次只看一小塊 key，怎麼知道整列的總和？答案是 \textbf{online softmax}。
+
+\subsection{先處理一個小問題：安全的 softmax}
+$e^{z}$ 很容易溢位（第 5 課提過：float16 最大約 65504，$e^{12}$ 就超過了）。實作上都會先減掉整列的最大值 $m=\max_k z_k$：
+\[
+\mathrm{softmax}(z)_j=\frac{e^{z_j-m}}{\sum_k e^{z_k-m}}
+\]
+分子分母同乘 $e^{-m}$，結果不變（第 5 課習題 5：softmax 只在乎分數的差），但現在每個指數都 $\le0$，$e^{\cdot}\le1$，不會溢位。麻煩的是：最大值 $m$ 也需要看完整列才知道。
+
+\subsection{Online softmax：邊讀邊修正}
+\textbf{一句話}：先用「目前看到的最大值」算，之後如果遇到更大的值，就把之前的結果乘一個修正係數。
+
+\begin{derivbox}[Online softmax 的遞推]
+我們要算的是一個 query 的輸出 $o=\sum_j p_jv_j$，$p=\mathrm{softmax}(z)$。維護三個量（一開始 $m=-\infty$、$\ell=0$、$\tilde o=0$，所以第一塊的修正係數 $e^{-\infty}=0$），處理完前面若干個 key 之後：
+\[
+m=\text{目前看過的最大分數},\qquad \ell=\sum_{\text{看過的 }j}e^{z_j-m},\qquad \tilde o=\sum_{\text{看過的 }j}e^{z_j-m}\,v_j
+\]
+來了一塊新的 key（分數 $z_j$、值 $v_j$），先更新最大值 $m'=\max(m,\ \text{這塊的最大分數})$。舊的 $\ell$、$\tilde o$ 是以 $m$ 為基準算的，要換成以 $m'$ 為基準。因為 $e^{z_j-m'}=e^{z_j-m}\cdot e^{m-m'}$，只要整體乘上 $e^{m-m'}$：
+\[
+\ell'=\ell\,e^{m-m'}+\sum_{\text{新的 }j}e^{z_j-m'},\qquad
+\tilde o'=\tilde o\,e^{m-m'}+\sum_{\text{新的 }j}e^{z_j-m'}v_j
+\]
+全部處理完後，$\tilde o/\ell=\sum_j\frac{e^{z_j-m}}{\sum_k e^{z_k-m}}v_j=\sum_jp_jv_j=o$。這跟一次看完整列的結果\textbf{完全相同}，只是計算順序不同——沒有任何近似。
+\end{derivbox}
+
+\textbf{手算}：一個 query 對 4 個 key 的分數是 $z=(1,2\ |\ 3,0)$，對應的 value（為了好算用純量）是 $v=(1,0\ |\ 2,4)$，分成兩塊。
+
+\textbf{一次算完}：$m=3$，$e^{z-m}=(0.135,\ 0.368,\ 1,\ 0.0498)$，$\ell=1.553$，$\tilde o=0.135\cdot1+0.368\cdot0+1\cdot2+0.0498\cdot4=2.334$，$o=2.334/1.553=1.503$。
+
+\textbf{分兩塊}：
+\begin{enumerate}
+  \item 第一塊 $(1,2)$：$m=2$，$e^{z-m}=(0.368,\ 1)$，$\ell=1.368$，$\tilde o=0.368\cdot1+1\cdot0=0.368$。
+  \item 第二塊 $(3,0)$：新最大值 $m'=3$，修正係數 $e^{2-3}=0.368$。
+  \[
+  \ell'=1.368\times0.368+e^{0}+e^{-3}=0.503+1+0.0498=1.553
+  \]
+  \[
+  \tilde o'=0.368\times0.368+1\cdot2+0.0498\cdot4=0.135+2+0.199=2.334
+  \]
+  \item $o=2.334/1.553=1.503$。一模一樣。
+\end{enumerate}
+
+\subsection{FlashAttention 的做法}
+Dao 等人（2022）的 FlashAttention 把 online softmax 跟分塊（tiling）結合。下面用 FlashAttention-2 的迴圈順序說明（概念最直觀；原版是 K/V 在外層）：
+\begin{enumerate}
+  \item 外層迴圈：把 $Q$ 切成好幾塊（每塊 $B_r$ 列，幾十到一百多）。每一塊 $Q$ 搬進 SRAM，留著。這一塊的每一列（每個 query）各有自己的一份 $m$、$\ell$、$\tilde o$，所以它們是長度 $B_r$ 的向量（$\tilde o$ 是 $B_r\times d$）。
+  \item 內層迴圈：依序把每一塊 $K$、$V$ 搬進 SRAM，在 SRAM 裡算這一小塊的分數，用 online softmax 更新每一列的 $m$、$\ell$、$\tilde o$。
+  \item 所有 $K$、$V$ 塊都處理完，把 $\tilde o/\ell$ 寫回 HBM。
+\end{enumerate}
+\begin{center}
+\begin{tikzpicture}[font=\footnotesize\sffamily,scale=0.9]
+  \draw[step=0.5,gray!40] (0,0) grid (4,-4);
+  \fill[accent!25] (0,-1) rectangle (4,-1.5);
+  \fill[mmfr!35] (2,-1) rectangle (2.5,-1.5);
+  \draw[thick] (0,0) rectangle (4,-4);
+  \node[above] at (2,0) {key（$K$、$V$ 分成 8 塊）};
+  \node[rotate=90,above] at (-0.1,-2) {query（$Q$ 分成 8 塊）};
+  \node[anchor=west,align=left] at (4.3,-1.25) {目前這一塊 $Q$ 留在 SRAM，\\一塊一塊掃過所有 $K$、$V$（深色是正在算的那一小塊）};
+  \node[anchor=west,align=left] at (4.3,-2.8) {整張 $T\times T$ 的分數表從來沒有存在 HBM 裡，\\每次只有一小塊在 SRAM};
+\end{tikzpicture}
+\end{center}
+$T\times T$ 的分數表\textbf{從來沒有完整存在過}，每次只有一小塊在 SRAM 裡。運算量完全一樣（甚至多一點點修正係數的乘法），但 HBM 的讀寫大幅減少，所以快很多、也省記憶體（不用存 $T^2$ 的表，記憶體只跟 $T$ 成正比）。
+
+\textbf{手算省了多少搬運}（$T=8000$、$d=96$、16 位元、一個頭）：標準做法的分數表 $Z$ 和權重表 $P$ 各 128 MB，各寫一次、讀一次，共約 $4\times128=512$ MB。FlashAttention 只需要讀 $Q$、$K$、$V$、寫 $O$，共 $4\times8000\times96\times2\approx6$ MB。相差約 80 倍。
+
+訓練時的 backward（第 2 課：反向傳播要用到 forward 的中間結果）需要 softmax 的結果 $P$，但它沒被存下來。FlashAttention 只存輸出 $O$ 與每列的 softmax 統計量（原版存 $m$、$\ell$；FlashAttention-2 合併成一個數），backward 時\textbf{重算}分數——多算一次，但比從 HBM 讀一張 $T\times T$ 的表還快。這又是「用運算換搬運」。
+
+論文報告在 GPT-2（長度 1K）的訓練上，比 HuggingFace 的實作快約 3 倍（比當時高度最佳化的 Megatron 快約 1.7 倍）。之後的 FlashAttention-2（2023）改善了平行化方式，FlashAttention-3（2024）針對 H100 的新硬體功能再最佳化。
+
+\begin{icbox}[FlashAttention = kernel fusion + tiling]
+這就是硬體設計常說的「資料重用」：把三級 pipeline 合成一級，中間結果留在 on-chip buffer，不寫回 DRAM。online softmax 則是讓 reduction（求最大值、求和）可以\textbf{串流}進行的演算法改寫——就像用 running max 與 running sum 的累加器，資料一邊流進來一邊更新，不需要先把整列存下來。
+\end{icbox}
+
+\begin{warnbox}[FlashAttention 不是近似]
+很多「加速 attention」的方法會犧牲精確度（只看部分位置、用近似公式）。FlashAttention 是\textbf{精確}計算，跟標準實作的差異只來自浮點運算順序不同。lab 第 4 題比較 PyTorch 內建的 SDPA 與手寫版本（新版 PyTorch 在 CPU 上也用 flash 風格的融合實作），差異約 $10^{-7}$。
+\end{warnbox}
+
+\begin{histbox}[其他降低 $T^2$ 成本的路線]
+FlashAttention 沒有改變 $O(T^2)$ 的運算量（$O(T^2)$ 讀作「跟 $T^2$ 成正比」）。另外有一些方法直接改變 attention 的定義，以降低運算量，但它們都是近似或不同的模型：
+\begin{itemize}
+  \item \textbf{滑動視窗}：每個字只看前面固定 $w$ 個字（Longformer 2020；Mistral 7B 用 $w=4096$）。運算量變成 $O(Tw)$。
+  \item \textbf{線性 attention}（Katharopoulos 等, 2020）：把 softmax 換成可以拆開的核函數，運算量變成 $O(T)$，還能寫成 RNN 的形式來生成。
+  \item \textbf{狀態空間模型}（Mamba, 2023 等）：完全不用 attention，回到「固定大小的狀態」這條路，但設計成可以平行訓練。
+\end{itemize}
+這些方法各有取捨，目前主流的大型語言模型仍以完整的 attention（搭配 FlashAttention、GQA）為主，或在部分層混用。
+\end{histbox}
+
+\section{對照 MiniMind 程式碼}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 程式碼怎麼做 \\
+\midrule
+GQA 的設定 & 22–23、95–97 & 8 個 Q 頭、4 個 KV 頭，\code{n\_rep=2} \\
+GQA：K、V 投影變小 & 101–102 & 輸出 $4\times96=384$ 維 \\
+GQA：把 4 組複製成 8 組 & 86–89、124 & \code{repeat\_kv} \\
+QK-Norm & 104–105、117 & 兩個 \code{RMSNorm(96)}，在 RoPE 之前 \\
+KV cache 的接續與儲存 & 120–123 & \code{torch.cat} 到舊的後面 \\
+FlashAttention（SDPA） & 109、125–126 & 符合條件時呼叫 \code{F.scaled\_dot\_product\_attention} \\
+手寫 attention（有 cache 時） & 128–131 & 遮罩只加在最後 $T$ 欄 \\
+padding 遮罩 & 130 & $-10^9$ \\
+只算最後幾個位置的 logits & 252–253 & \code{logits\_to\_keep} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{完整的 \code{forward}，標上 shape}
+設輸入 \code{x} 為 \code{(B, T, 768)}，KV cache 裡已有 $S$ 個位置（沒有 cache 時 $S=0$）。行尾的 shape 註解是本講義加的：
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=111]{python}
+    def forward(self, x, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
+        bsz, seq_len, _ = x.shape
+        xq, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)  # (B,T,768) (B,T,384) (B,T,384)
+        xq = xq.view(bsz, seq_len, self.n_local_heads, self.head_dim)  # (B,T,8,96)
+        xk = xk.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)  # (B,T,4,96)
+        xv = xv.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)  # (B,T,4,96)
+        xq, xk = self.q_norm(xq), self.k_norm(xk)  # 形狀不變
+        cos, sin = position_embeddings
+        xq, xk = apply_rotary_pos_emb(xq, xk, cos, sin)  # 形狀不變
+        if past_key_value is not None:
+            xk = torch.cat([past_key_value[0], xk], dim=1)  # (B,S+T,4,96)
+            xv = torch.cat([past_key_value[1], xv], dim=1)
+        past_kv = (xk, xv) if use_cache else None
+        xq, xk, xv = (xq.transpose(1, 2), repeat_kv(xk, self.n_rep).transpose(1, 2), repeat_kv(xv, self.n_rep).transpose(1, 2))  # (B,8,T,96) (B,8,S+T,96) (B,8,S+T,96)
+        if self.flash and (seq_len > 1) and (not self.is_causal or past_key_value is None) and (attention_mask is None or torch.all(attention_mask == 1)):
+            output = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=self.dropout if self.training else 0.0, is_causal=self.is_causal)
+        else:
+            scores = (xq @ xk.transpose(-2, -1)).float() / math.sqrt(self.head_dim)  # (B,8,T,S+T)
+            if self.is_causal: scores[:, :, :, -seq_len:] += torch.full((seq_len, seq_len), float("-inf"), device=scores.device).triu(1)
+            if attention_mask is not None: scores += (1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)) * -1e9
+            output = self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv  # (B,8,T,96)
+        output = output.transpose(1, 2).reshape(bsz, seq_len, -1)  # (B,T,768)
+        output = self.resid_dropout(self.o_proj(output))  # (B,T,768)
+        return output, past_kv
+\end{minted}
+
+\subsection{GQA（第 101–102、113–116、124 行，\code{repeat\_kv} 第 86–89 行）}
+\begin{itemize}
+  \item 第 101–102 行：\code{k\_proj}、\code{v\_proj} 的輸出是 \code{num\_key\_value\_heads * head\_dim}$=4\times96=384$，只有 \code{q\_proj} 的一半——表格裡「$W_K+W_V$ 參數減半」就在這裡。
+  \item 第 115–116 行：K、V 切成 4 個頭，Q 切成 8 個頭（第 114 行）。
+  \item 第 120–123 行：KV cache 存的是\textbf{只有 4 個頭}的 \code{xk}、\code{xv}（第 123 行在 \code{repeat\_kv} 之前）——這就是 KV cache 減半的原因。如果先複製再存，就白省了。
+  \item 第 124 行：計算之前才用 \code{repeat\_kv} 把 4 組複製成 8 組，讓每個 Q 頭都有 K/V 可以配對。
+\end{itemize}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=86]{python}
+def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    bs, slen, num_key_value_heads, head_dim = x.shape
+    if n_rep == 1: return x
+    return (x[:, :, :, None, :].expand(bs, slen, num_key_value_heads, n_rep, head_dim).reshape(bs, slen, num_key_value_heads * n_rep, head_dim))
+\end{minted}
+\code{x[:, :, :, None, :]} 在頭的維度後面插入一個長度 1 的維度：\code{(B,T,4,1,96)}；\code{expand} 把它「虛擬地」擴成 \code{(B,T,4,2,96)}（第 1 課的廣播，不真的複製）；\code{reshape} 攤平成 \code{(B,T,8,96)}——這一步因為記憶體不連續，\textbf{會真的複製}一份（第 1 課）。這份 8 頭的版本只是計算用的暫存，不會存進 cache。頭的順序是 \code{[kv0, kv0, kv1, kv1, kv2, kv2, kv3, kv3]}：\textbf{第 $h$ 個 Q 頭用第 $\lfloor h/2\rfloor$ 組 K/V}，也就是 Q 頭 0、1 一組，2、3 一組……正是 3.2 節圖中間那一欄。
+
+\subsection{QK-Norm（第 104–105、117 行）}
+\code{q\_norm}、\code{k\_norm} 是兩個 \code{RMSNorm(head\_dim)}，權重形狀 \code{(96,)}。它作用在最後一維，所以：每個頭、每個位置的 96 維向量各自正規化；8 個頭\textbf{共用同一組} $\gamma$（\code{q\_norm} 一組、\code{k\_norm} 一組）。
+
+第 117 行在 RoPE（第 119 行）之前。旋轉不改變長度，所以「除以 RMS」放在旋轉前後都一樣；但 $\gamma$ 是逐維相乘的，而旋轉會把第 $j$ 維和第 $j+48$ 維混在一起，兩者\textbf{不能交換順序}（lab 第 6 題驗證）。MiniMind 與 Qwen3 都是先 Norm 再旋轉。
+
+\subsection{FlashAttention 捷徑的條件（第 109、125–126 行）}
+\code{F.scaled\_dot\_product\_attention}（SDPA）是 PyTorch 內建的 attention，會依硬體與輸入自動選用最佳化實作（GPU 上的 FlashAttention 等；新版 PyTorch 在 CPU 上也有 flash 風格的融合實作）。第 125 行的四個條件都成立才走這條路：
+\begin{enumerate}
+  \item \code{self.flash}：設定 \code{flash\_attn=True}（第 21 行預設）且 PyTorch 有這個函式（第 109 行）。
+  \item \code{seq\_len > 1}：這次輸入不只 1 個字。只有 1 個字（生成時的每一步）時，分數表只有 $1\times(S+1)$，沒什麼好省的。
+  \item \code{not self.is\_causal or past\_key\_value is None}：MiniMind 的 \code{is\_causal} 永遠是 True，所以這個條件化簡成「\code{past\_key\_value is None}」，也就是沒有 KV cache。原因：SDPA 的 \code{is\_causal=True} 把遮罩對齊在左上角，假設 Q 和 K 從同一個位置開始。有 cache 時（例如 $S=6$ 個舊字、$T=4$ 個新字），左上角對齊會讓第一個新字（位置 6）只看得到 key 0，顯然錯了；正確的做法是對齊在右下角（見 6.5 節）。
+  \item 沒有 padding 遮罩，或遮罩全是 1。
+\end{enumerate}
+結論：\textbf{一般的預訓練／SFT 訓練，以及沒有 padding 的 prefill（生成前把整段 prompt 送進去的那一次，第 6 課）走 SDPA；之後每次生成 1 個字（decode）、以及帶 padding 遮罩的情況（例如第 15 課的強化學習訓練、一次推理好幾句長短不一的 prompt）走手寫版本}。這也符合第 1 節的分析：decode 本來就是 memory-bound，瓶頸在搬權重與 KV cache，不在分數表。
+
+\subsection{有 cache 時的遮罩（第 129 行）}
+有 cache 時，\code{scores} 是 \code{(B, 8, T, S+T)}：$T$ 個新 query 對 $S+T$ 個 key。新的字可以看所有舊的字（前 $S$ 欄全部可看）；新的字之間要因果遮罩。所以第 129 行只在\textbf{最後 $T$ 欄}加上 $T\times T$ 的上三角 $-\infty$：
+\[
+\text{scores}=\Big[\ \underbrace{\text{全部可看}}_{S\ \text{欄（舊的字）}}\ \Big|\ \underbrace{\text{上三角遮罩}}_{T\ \text{欄（新的字）}}\ \Big]
+\]
+例如 $S=6$、$T=4$：第 1 個新字（位置 6）可以看位置 0–6，第 4 個新字（位置 9）可以看 0–9。lab 第 5 題會把 10 個字切成 6 + 4 兩次送進去（第二次帶 cache），驗證結果跟一次送 10 個完全相同。
+
+\subsection{padding 遮罩（第 130 行）}
+一個 batch 裡句子長短不一時，短的句子要補上 padding（第 3 課）。這是另一種遮罩，告訴 attention 哪些欄是補上去的、不該看。\code{attention\_mask} 是 \code{(B, S+T)}，1 是真的字、0 是 padding。\code{(1-mask)*-1e9} 讓 padding 欄的分數變成 $-10^9$；兩次 \code{unsqueeze} 把形狀變成 \code{(B,1,1,S+T)}，廣播到所有頭、所有 query。用 $-10^9$ 而不是 $-\infty$：效果一樣（$e^{-10^9}$ 在浮點數裡就是 0），又能避免整列都被遮住時出現 $-\infty-(-\infty)=$ \code{nan}。
+
+\subsection{\code{logits\_to\_keep}（第 252–253 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=252]{python}
+        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        logits = self.lm_head(hidden_states[:, slice_indices, :])
+\end{minted}
+\code{lm\_head} 是 $768\times6400$ 的大矩陣，對每個位置都算一次很浪費：生成時只需要最後一個位置的機率（第 5 課第 7 節）。\code{logits\_to\_keep=1} 只算最後 1 個位置。預設 0 時 \code{slice(-0, None)} 等於 \code{slice(0, None)}，也就是全部位置（訓練時要用）。
+
+\subsection{Dropout}
+\code{attn\_dropout}、\code{resid\_dropout}、SDPA 的 \code{dropout\_p}，三者都由 \code{config.dropout} 控制，MiniMind 預設 0（第 17 行），實際上都不作用。
+
+\section{實作}
+\code{lab.ipynb} 共 7 題：
+\begin{enumerate}
+  \item 手寫 \code{repeat\_kv}（第 6.2 節）。
+  \item 算 MHA／GQA／MQA 的 $W_K+W_V$ 參數量與 KV cache 大小（第 2、3 節）。
+  \item 用 MiniMind 的權重，不呼叫模組，手寫完整的 attention forward（第 6.1 節）。
+  \item 驗證 SDPA 與手寫兩條路徑等價（第 5 節、第 6.4 節）。
+  \item 把輸入切兩段送入，驗證 KV cache 與遮罩對齊（第 6.5 節）。
+  \item 觀察 QK-Norm 對分數大小的影響，並驗證 Norm 與 RoPE 的順序不能交換（第 4 節、第 6.3 節）。
+  \item 驗證 \code{logits\_to\_keep}（第 6.7 節）。
+\end{enumerate}
+
+\section{習題}
+\begin{enumerate}
+  \item 用 MiniMind 的數字：一段 2000 個 token 的對話，KV cache 有多大？如果改成 MHA 呢？MQA 呢？
+  \item 為什麼 batch 變大可以提高生成時「權重」那部分的運算強度，卻不能提高「KV cache」那部分的運算強度？
+  \item GQA 從 MHA 模型轉換時，把同一組的 K 投影矩陣取平均。如果改成「只保留每組的第一個頭」，你覺得哪個比較好？為什麼？
+  \item 照 4 節推導框，如果 $d=128$，QK-Norm（不計 $\gamma$）之後分數 $q\cdot k/\sqrt d$ 的最大可能值是多少？
+  \item 手算 online softmax：分數 $(0,4\ |\ 1,5)$、value $(1,1\ |\ 0,2)$，分兩塊處理，並跟一次算完比較。
+  \item FlashAttention 的運算量跟標準實作一樣，為什麼還能快？如果 GPU 的 HBM 頻寬變成無限大，它還會比較快嗎？
+  \item MiniMind 生成時（decode）為什麼不走 SDPA？這樣會很慢嗎？
+  \item 為什麼 MiniMind 存進 KV cache 的是 \code{repeat\_kv} 之前的 K、V？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Shazeer, \emph{Fast Transformer Decoding: One Write-Head is All You Need}, 2019.——MQA。
+  \item Ainslie et al., \emph{GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints}, 2023.
+  \item DeepSeek-AI, \emph{DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model}, 2024.——MLA。
+  \item Dehghani et al., \emph{Scaling Vision Transformers to 22 Billion Parameters}, 2023.——QK 正規化與 attention logits 的增長。
+  \item Milakov \& Gimelshein, \emph{Online normalizer calculation for softmax}, 2018.——online softmax。
+  \item Dao et al., \emph{FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness}, 2022；Dao, \emph{FlashAttention-2}, 2023.
+  \item Williams, Waterman, Patterson, \emph{Roofline: An Insightful Visual Performance Model for Multicore Architectures}, 2009.——roofline model。
+\end{itemize}
+
+\end{document}

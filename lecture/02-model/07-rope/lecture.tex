@@ -1,0 +1,464 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+\renewcommand{\lecturechapter}{第 2 章 讀懂模型}
+
+\begin{document}
+\makelecturetitle{7}{位置編碼與 RoPE}{怎麼告訴模型「誰在前、誰在後」，以及怎麼讓模型讀更長的文字}{6–8 小時}
+
+\begin{goals}
+  \item 說得出為什麼 Transformer 一定需要位置資訊，以及一個好的位置編碼該有哪些性質
+  \item 認識位置編碼的主要家族：學習的位置表、正弦編碼、相對位置偏置（T5）、ALiBi、RoPE，以及各自的優缺點
+  \item 自己推導出 RoPE：為什麼「旋轉」能讓 attention 分數只跟相對距離有關
+  \item 理解多頻率的設計、\code{rope\_theta} 的意義，並能算出每一對的「波長」
+  \item 理解「讀超過訓練長度的文字」為什麼會出問題，以及位置內插、NTK、YaRN 三種解法的差別
+  \item 把每一條公式對應到 MiniMind 的程式碼行號
+\end{goals}
+
+\textbf{先修}：第 5 課（attention、排列等變性）、第 6 課（KV cache）。數學上需要：三角函數、二維旋轉矩陣、複數的 $e^{i\phi}=\cos\phi+i\sin\phi$（Euler 公式：$e^{i\phi}$ 就是複數平面單位圓上角度為 $\phi$ 的那一點。不熟也沒關係，3.3 節只是同一個推導的另一種寫法，可以跳過）。
+
+\section{問題：attention 分不出順序}
+
+\subsection{回顧}
+第 5 課證明過：如果只有 attention，把句子的字重新排列，每個字算出來的向量完全一樣，只是跟著換位置（排列等變性）。對模型來說，「狗咬人」和「人咬狗」是同一袋字。但語言的意思高度依賴順序，所以我們必須把「每個字在第幾個位置」告訴模型。這件事叫\textbf{位置編碼}（positional encoding）。
+
+\subsection{好的位置編碼要滿足什麼}
+在看各種方法之前，先想清楚我們想要什麼：
+\begin{enumerate}
+  \item \textbf{分得出每個位置}：不同位置要有不同的編碼。
+  \item \textbf{表達相對關係}：語言裡重要的常常是「相對距離」——「前一個字」「三個字以前的主詞」。同一句話出現在文章第 5 個字或第 500 個字開始，意思不該改變。所以最好讓模型能直接感受到「兩個字相隔多遠」。
+  \item \textbf{能處理比訓練時更長的文字}（外推，extrapolation）：訓練時最長 2048 個字，使用時遇到 4000 個字，最好不要壞掉。
+  \item \textbf{便宜}：不要大幅增加參數或運算。
+\end{enumerate}
+接下來每介紹一種方法，都用這四點來檢查。
+
+\section{位置編碼的家族}
+
+\subsection{學一張位置表（絕對位置）}
+\textbf{一句話}：每個位置一個向量，像查字典一樣查出來，加到字的向量上。
+
+GPT-1、GPT-2、BERT 都這麼做，第 5 課的 lab 也是：開一個 \code{nn.Embedding(最大長度, C)}，第 $t$ 個位置查出向量 $p_t$，把 $x_t+p_t$ 送進模型。$p_t$ 跟其他參數一起訓練。
+\begin{itemize}
+  \item 分得出位置：$\checkmark$。
+  \item 相對關係：$\times$。模型學到的是「第 37 號位置長這樣」。要知道「相隔 3」，得自己從 $p_{37}$ 和 $p_{40}$ 推出來，而且 $(37,40)$ 和 $(100,103)$ 要分別學。
+  \item 外推：$\times$。表只有「最大長度」那麼多格，超過就沒有向量可查。就算硬加大表格，後面那些格子也從沒被訓練過。
+  \item 便宜：多了 最大長度 $\times C$ 個參數，還可以。
+\end{itemize}
+
+\subsection{正弦位置編碼（原始 Transformer）}
+\textbf{一句話}：不用學，用一組不同速度的 sin、cos 直接算出位置向量。
+
+Vaswani 等（2017）的公式：位置 $pos$ 的編碼是一個 $d$ 維向量，第 $2i$ 維和第 $2i+1$ 維是
+\[
+PE(pos,2i)=\sin\!\Big(\frac{pos}{10000^{2i/d}}\Big),\qquad PE(pos,2i+1)=\cos\!\Big(\frac{pos}{10000^{2i/d}}\Big)
+\]
+可以想成 $d/2$ 個\textbf{時鐘}，每個時鐘的指針以不同速度轉動：第 $i$ 個時鐘每走一個位置轉 $\omega_i=10000^{-2i/d}$ 弧度，$(\sin,\cos)$ 就是指針尖端的座標。$i=0$ 的時鐘最快（每 $2\pi\approx6.3$ 個位置轉一圈），最後一個最慢（原論文說約 $2\pi\times10000\approx6.3$ 萬個位置轉一圈；嚴格是 $2\pi\cdot10000^{(d-2)/d}$，$d$ 大時接近）。
+
+\begin{icbox}[多頻率編碼 = 計數器的各個位元]
+二進位計數器的 bit 0 每個 cycle 翻一次，bit 1 每兩個 cycle 翻一次，越高的位元翻得越慢。只看 bit 0 分不出 3 和 5，但所有位元合起來就能唯一表示一個數。正弦編碼的每個時鐘就像一個「連續版」的位元：快的分辨近距離，慢的分辨遠距離。也可以想成 DDS 裡的一組 NCO：每個 NCO 的 phase increment 不同，位置 $pos$ 就是累加了 $pos$ 次之後的相位。
+\end{icbox}
+
+原論文說選這個函數，是因為他們\textbf{猜測}它能讓模型容易學會相對位置：對任何固定的距離 $\Delta$，$PE(pos+\Delta)$ 都可以寫成 $PE(pos)$ 的線性函數。
+
+\begin{derivbox}[$PE(pos+\Delta)$ 是 $PE(pos)$ 的線性函數]
+只看一個時鐘，角速度 $\omega$。由三角函數的和角公式：
+\[
+\begin{aligned}
+\sin(\omega(pos+\Delta))&=\sin(\omega\,pos)\cos(\omega\Delta)+\cos(\omega\,pos)\sin(\omega\Delta)\\
+\cos(\omega(pos+\Delta))&=\cos(\omega\,pos)\cos(\omega\Delta)-\sin(\omega\,pos)\sin(\omega\Delta)
+\end{aligned}
+\]
+寫成矩陣：
+\[
+\begin{pmatrix}\sin(\omega(pos+\Delta))\\ \cos(\omega(pos+\Delta))\end{pmatrix}
+=\underbrace{\begin{pmatrix}\cos\omega\Delta&\sin\omega\Delta\\ -\sin\omega\Delta&\cos\omega\Delta\end{pmatrix}}_{\text{只跟 }\Delta\text{ 有關}}
+\begin{pmatrix}\sin(\omega\,pos)\\ \cos(\omega\,pos)\end{pmatrix}
+\]
+中間的矩陣是一個\textbf{旋轉矩陣}，只跟距離 $\Delta$ 有關，跟 $pos$ 無關。（因為向量排成 $(\sin,\cos)$ 的順序，它看起來是順時針轉，跟 3.2 節的 $R$ 正負號相反；方向不重要，重點是只跟 $\Delta$ 有關。）也就是說：「往後挪 $\Delta$ 格」等於「把每個時鐘的指針轉一個固定角度」。這個觀察是 RoPE 的種子。
+\end{derivbox}
+
+檢查四點：分得出位置 $\checkmark$；相對關係：\textbf{有潛力}但不保證。位置向量是\textbf{加}在字向量上的，位置 $t$ 的 query 跟位置 $s$ 的 key 算分數時（$x$ 是字向量、$p$ 是位置向量）：
+\[
+(x_t+p_t)W_QW_K^{\mathsf T}(x_s+p_s)^{\mathsf T}=\underbrace{x_tW_QW_K^{\mathsf T}x_s^{\mathsf T}}_{\text{字×字}}+\underbrace{x_tW_QW_K^{\mathsf T}p_s^{\mathsf T}}_{\text{字×位置}}+\underbrace{p_tW_QW_K^{\mathsf T}x_s^{\mathsf T}}_{\text{位置×字}}+\underbrace{p_tW_QW_K^{\mathsf T}p_s^{\mathsf T}}_{\text{位置×位置}}
+\]
+只有最後一項可能只跟距離有關，而且它還被 $W_QW_K^{\mathsf T}$ 夾住，不保證保留推導框裡那個漂亮的旋轉結構；中間兩項則把字和絕對位置綁在一起。外推：公式對任何位置都算得出來，但實驗上超過訓練長度效果仍然很差；便宜：$\checkmark$，零參數。原論文也試了學習的位置表，結果幾乎一樣，選正弦是希望它能外推。
+
+\subsection{相對位置：直接在分數上加「距離偏置」}
+\textbf{一句話}：與其告訴每個字「你在第幾號」，不如在 attention 分數上直接加一個「跟距離有關的數」。
+
+\begin{itemize}
+  \item \textbf{Shaw 等（2018）}：為每一種相對距離 $j-i$ 學一個向量，加到 key（和 value）上，距離太遠的一律截斷成同一個。
+  \item \textbf{T5}（Raffel 等, 2019）更簡化：每個頭為每種距離學\textbf{一個純量}，直接加到分數上（沿用第 5 課的符號，$z_{ts}$ 是位置 $t$ 的 query 對位置 $s$ 的 key 的分數）：$z_{ts}=q_t\cdot k_s+b_{t-s}$。距離分成 32 個「桶」：近的距離一個距離一個桶，越遠的桶越寬（按對數變寬），距離 128 以上全部落在同一個桶。例如單向時，距離 0–15 各自一桶，之後大約是 16–18、19–21、……一桶比一桶寬。（雙向的編碼器則把桶分給前後兩個方向。）
+\end{itemize}
+相對關係 $\checkmark$（直接用距離）；外推：還不錯，因為超過的距離都落在最後一個桶。但要另外存一張偏置表、每次加到分數上，跟高速的 attention 實作（第 8 課的 FlashAttention）結合時需要額外處理。
+
+\subsection{ALiBi：離越遠，扣越多分}
+\textbf{一句話}：每個頭在分數上扣掉「距離 × 一個固定斜率」，越遠的字越不受注意。
+
+Press、Smith、Lewis（2021）的 ALiBi（Attention with Linear Biases）連偏置都不學：
+\[
+z_{ts}=q_t\cdot k_s-\mu_h\cdot(t-s),\qquad s\le t
+\]
+斜率 $\mu_h$ 每個頭（第 $h$ 個頭）不同，固定不學。8 個頭時取 $\tfrac12,\tfrac14,\dots,\tfrac1{256}$（等比數列）：斜率大的頭只看附近，斜率小的頭能看遠。論文標題叫 \emph{Train Short, Test Long}：用 1024 長度訓練，可以在 2048 甚至更長的文字上維持不錯的表現，外推能力很好。缺點是它「離越遠越不重要」的假設很強，遠處的字天生被壓低。BLOOM 等模型用了 ALiBi，但後來主流還是選了 RoPE。
+
+\subsection{RoPE：把位置轉進 $q$ 和 $k$}
+Su 等人（2021，論文 \emph{RoFormer}）提出的 RoPE（Rotary Position Embedding，旋轉位置編碼）是今天的主流：LLaMA、Qwen、Mistral、DeepSeek，以及 MiniMind 都用它。它的想法正好接上正弦編碼推導框的結論——「位置差 $k$ = 轉一個角度」——只是不再把位置\textbf{加}到輸入上，而是直接把 $q$ 和 $k$ \textbf{轉}一個跟位置成正比的角度。下一節詳細推導。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l c c c X}
+\toprule
+方法 & 相對關係 & 外推 & 參數 & 代表模型 \\
+\midrule
+學習的位置表 & $\times$ & $\times$ & 有 & GPT-1/2、BERT \\
+正弦編碼 & 間接 & 差 & 無 & 原始 Transformer \\
+T5 相對偏置 & $\checkmark$ & 尚可 & 少 & T5 \\
+ALiBi & $\checkmark$ & 好 & 無 & BLOOM、MPT \\
+RoPE & $\checkmark$ & 差，但可用 YaRN 等方法延長 & 無 & LLaMA、Qwen、MiniMind \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{RoPE 的推導}
+
+\subsection{我們要的性質，寫成數學}
+\textbf{一句話}：我們要一種「加入位置」的方法，讓兩個字的分數只跟「它們相隔多遠」有關。比喻：兩個人站在路上，整組人一起往前搬 100 公尺，他們之間的距離不變。
+
+位置 $m$ 的字有 query $q$，位置 $n$ 的字有 key $k$（這裡的 $q$、$k$ 是\textbf{還沒加入位置}的向量）。我們想找一個「加入位置」的函數 $f$，讓
+\[
+f(q,m)\cdot f(k,n)=g(q,\,k,\,n-m)
+\]
+$g$ 是某個只吃 $q$、$k$、$n-m$ 三樣東西的函數。也就是：加入位置後的內積（attention 分數），只透過 $n-m$ 依賴位置。這樣模型看到的永遠是「相隔多遠」，不管在文章的哪裡。
+
+\subsection{二維：轉一下就好}
+先只看二維向量。把向量逆時針轉 $\alpha$ 角的矩陣是
+\[
+R(\alpha)=\begin{pmatrix}\cos\alpha & -\sin\alpha\\ \sin\alpha & \cos\alpha\end{pmatrix}
+\]
+RoPE 的定義：位置 $m$ 的向量轉 $m\theta$ 角，$f(q,m)=R(m\theta)\,q$。$\theta$ 是一個固定的角速度。
+
+\textbf{手算}：$\theta=30^\circ$，$q=(1,0)$ 在位置 3，$k=(1,0)$ 在位置 1（key 在 query 前面，符合因果遮罩）。$q$ 轉 $90^\circ$ 變成 $(0,1)$，$k$ 轉 $30^\circ$ 變成 $(0.866,0.5)$，內積 $0.5=\cos60^\circ$。換成位置 13 和 11：$q$ 轉 $390^\circ$（等於 $30^\circ$）變成 $(0.866,0.5)$，$k$ 轉 $330^\circ$ 變成 $(0.866,-0.5)$，內積 $0.75-0.25=0.5$。一樣！因為兩者都相隔 2 格、夾角都是 $60^\circ$。（這裡 $q$、$k$ 內容相同，太對稱了；習題 3 會看到內容不同時，RoPE 也分得出誰在前、誰在後。）
+
+\begin{derivbox}[內積只剩下 $n-m$]
+\[
+f(q,m)\cdot f(k,n)=\big(R(m\theta)q\big)^{\mathsf T}\big(R(n\theta)k\big)=q^{\mathsf T}R(m\theta)^{\mathsf T}R(n\theta)\,k
+\]
+旋轉矩陣有兩個性質：
+\begin{itemize}
+  \item 轉置 = 反方向轉：$R(\alpha)^{\mathsf T}=R(-\alpha)$。（把 $R(\alpha)$ 轉置，$\sin$ 的正負對調，正好是 $\cos(-\alpha)=\cos\alpha$、$\sin(-\alpha)=-\sin\alpha$。）
+  \item 連續轉兩次 = 角度相加：$R(\alpha)R(\beta)=R(\alpha+\beta)$。（展開後就是和角公式。）
+\end{itemize}
+所以 $R(m\theta)^{\mathsf T}R(n\theta)=R(-m\theta)R(n\theta)=R((n-m)\theta)$，
+\[
+f(q,m)\cdot f(k,n)=q^{\mathsf T}R\big((n-m)\theta\big)\,k
+\]
+\textbf{位置只以 $n-m$ 的形式出現}，正是我們要的。直覺：兩支指針各自轉了不同角度，但它們之間的夾角只跟「多轉了幾格」有關。
+\end{derivbox}
+
+\begin{center}
+\begin{tikzpicture}[scale=1.1,font=\small\sffamily]
+  \draw[gray!50] (0,0) circle (1.6);
+  \draw[-{Stealth},thick,accent] (0,0) -- (20:1.6) node[right] {$q$ 轉 $m\theta$};
+  \draw[-{Stealth},thick,mmfr] (0,0) -- (75:1.6) node[above] {$k$ 轉 $n\theta$};
+  \draw[icfr,thick] (20:0.6) arc (20:75:0.6);
+  \node[icfr] at (47:0.95) {$(n-m)\theta$};
+  \begin{scope}[xshift=5cm]
+  \draw[gray!50] (0,0) circle (1.6);
+  \draw[-{Stealth},thick,accent] (0,0) -- (80:1.6) node[above] {$q$ 轉 $(m{+}5)\theta$};
+  \draw[-{Stealth},thick,mmfr] (0,0) -- (135:1.6) node[left] {$k$ 轉 $(n{+}5)\theta$};
+  \draw[icfr,thick] (80:0.6) arc (80:135:0.6);
+  \node[icfr] at (107:0.95) {$(n-m)\theta$};
+  \end{scope}
+  \node at (2.5,-2) {兩個位置都往後挪 5 格：兩支指針一起多轉 $5\theta$，夾角不變，內積不變};
+\end{tikzpicture}
+\end{center}
+
+\subsection{用複數看，更簡潔}
+RoFormer 論文是用複數推導的。把二維向量 $(a,b)$ 看成複數 $a+bi$；所以 $q=(q_1,q_2)$ 也看成複數 $q_1+iq_2$。乘上 $e^{i\phi}=\cos\phi+i\sin\phi$，就等於把它轉 $\phi$ 角（這是複數乘法的幾何意義：長度相乘、角度相加，而 $e^{i\phi}$ 的長度是 1、角度是 $\phi$）。
+
+兩個二維向量的內積，等於 $\mathrm{Re}[\,q\,\overline{k}\,]$（$\overline{k}$ 是共軛，$\mathrm{Re}$ 取實部；驗算：$(a+bi)(c-di)$ 的實部是 $ac+bd$）。於是
+\[
+f(q,m)\cdot f(k,n)=\mathrm{Re}\big[(q e^{im\theta})\,\overline{(k e^{in\theta})}\big]=\mathrm{Re}\big[q\,\overline{k}\,e^{i(m-n)\theta}\big]
+\]
+第二個等號用到兩件事：乘積的共軛等於共軛的乘積，$\overline{ke^{in\theta}}=\overline{k}\,\overline{e^{in\theta}}$；而 $e^{in\theta}$ 的共軛就是 $e^{-in\theta}$（單位圓上的點對實軸鏡射）。然後 $e^{im\theta}$ 和 $e^{-in\theta}$ 相乘，指數直接相加成 $i(m-n)\theta$。這裡是 $m-n$、3.2 節是 $n-m$，只是寫法不同：取實部之後兩者給出同一個數。重點一樣——位置只以相對距離出現。
+
+\subsection{推廣到高維：很多個不同速度的時鐘}
+$q$、$k$ 不是二維，而是 $d$ 維（MiniMind 每個頭 $d=96$）。做法：把 $d$ 維拆成 $d/2$ \textbf{對}，每一對當成一個二維平面，各自用不同的角速度 $\theta_i$ 旋轉：
+\[
+\theta_i=\text{base}^{-2i/d},\qquad i=0,1,\dots,\tfrac d2-1
+\]
+這跟正弦編碼的頻率是同一個公式（原始的 base 是 10000）。哪兩維湊成一對？RoFormer 論文用相鄰的兩維（第 0、1 維一對，第 2、3 維一對……），先這樣想就好；MiniMind 實作上的配法不同但等價，見 5.2 節。$d$ 維內積就是 $d/2$ 對各自的二維內積相加；每一對都只跟 $n-m$ 有關，加起來當然也只跟 $n-m$ 有關：
+\[
+f(q,m)\cdot f(k,n)=\sum_{i=0}^{d/2-1}\big(q^{(i)}\big)^{\mathsf T}R\big((n-m)\theta_i\big)\,k^{(i)}
+\]
+$q^{(i)}$ 是 $q$ 的第 $i$ 對（兩個數）。
+
+\textbf{手算（$d=4$）}：兩對，角速度 $\theta_0=90^\circ$、$\theta_1=30^\circ$；$q=k=(1,0,\ 1,0)$。$q$ 在位置 1、$k$ 在位置 0：第 0 對 $q$ 轉 $90^\circ$ 得 $(0,1)$，跟 $(1,0)$ 內積 0；第 1 對 $q$ 轉 $30^\circ$ 得 $(0.866,0.5)$，內積 0.866；總分 0.866。兩個都往後挪 1 格（$q$ 在 2、$k$ 在 1）：第 0 對是 $(-1,0)\cdot(0,1)=0$，第 1 對是 $(0.5,0.866)\cdot(0.866,0.5)=0.866$，總分還是 0.866。
+
+\textbf{為什麼要很多種速度？}只有一個快時鐘的話，相隔 1 格和相隔（大約）$1+2\pi/\theta$ 格會轉到同一個角度，分不出來；只有一個慢時鐘的話，相隔 1 格和 2 格的角度差太小，也分不清楚。快慢都有，就像計數器的低位元和高位元，近的遠的都分得出來。
+
+\subsection{RoPE 跟正弦編碼的關鍵差別}
+兩者用的頻率一樣，差別在於\textbf{作用的位置}：
+\begin{itemize}
+  \item 正弦編碼\textbf{加}在輸入 $x$ 上，之後經過 $W_Q$、$W_K$ 混在一起，內積展開有一堆交叉項，相對距離的結構被打亂。
+  \item RoPE 在 $q$、$k$ 算好\textbf{之後}才\textbf{乘}上旋轉矩陣，內積裡位置只以 $n-m$ 出現，乾乾淨淨。而且\textbf{只轉 $q$、$k$，不轉 $v$}：位置只該影響「誰看誰」（分數），不該影響「拿到什麼內容」。
+  \item 每一層的 attention 都重新套用一次，不是只在最前面加一次。
+  \item 旋轉不改變向量長度，所以不會干擾 $q$、$k$ 的大小。
+\end{itemize}
+RoFormer 論文還指出：在 $\theta_i=10000^{-2i/d}$ 這種設計下，內積的一個上界會隨著相對距離變大而大致變小，作者把這解讀成「越遠的字關聯越弱」的合理傾向。這是一個上界的性質，不代表實際的分數一定隨距離遞減。
+
+\subsection{頻率與 \code{rope\_theta}}
+第 $i$ 對的\textbf{波長}（轉一圈需要幾個位置）是
+\[
+\lambda_i=\frac{2\pi}{\theta_i}=2\pi\cdot\text{base}^{2i/d}
+\]
+MiniMind：$d=96$、base $=10^6$（\code{rope\_theta}）。
+\begin{center}\small
+\begin{tabular}{lccccc}
+\toprule
+第幾對 $i$ & 0 & 1 & 2 & 3 & 47 \\
+\midrule
+波長 $\lambda_i$（token） & 6.3 & 8.4 & 11.2 & 14.9 & 約 471 萬 \\
+\bottomrule
+\end{tabular}
+\end{center}
+相鄰兩對的波長比是 $\text{base}^{2/d}=10^{6/48}\approx1.33$，所以波長是等比數列。
+
+\textbf{base 越大，最慢的時鐘越慢}，能分辨的距離越遠。原始 Transformer 和 LLaMA 1、2 用 10000，Code Llama 與 Qwen2 系列用 $10^6$，LLaMA 3 用 500000。趨勢是：要支援越長的文字，base 調得越大。
+
+\begin{trybox}[算一算]
+MiniMind 預訓練時每段最長 340 個 token。哪些對在 340 個 token 內至少轉完一圈？令 $\lambda_i\le340$：$10^{6\cdot 2i/96}=10^{i/8}\le340/2\pi\approx54$，兩邊取 $\log_{10}$：$i/8\le\log_{10}54\approx1.733$，得 $i\le13.9$。所以第 0–13 對在訓練中轉過完整的圈，\textbf{第 14–47 對連一圈都沒轉完}——它們在訓練時只見過圓周上的一小段角度。記住這件事，下一節會用到。
+\end{trybox}
+
+\section{讀更長的文字：外推與內插}
+
+\subsection{問題出在哪}
+模型在長度 $L$ 以內訓練，使用時遇到更長的文字。對 RoPE 來說：
+\begin{itemize}
+  \item \textbf{快時鐘（高頻）}：訓練時已經轉了很多圈，所有角度都見過。更長的距離只是「再多轉幾圈」，角度本身並不陌生。
+  \item \textbf{慢時鐘（低頻）}：訓練時只轉了一小段，例如只見過 $0^\circ$ 到 $40^\circ$。距離一長，角度轉到 $80^\circ$、$120^\circ$——\textbf{訓練時從來沒見過}。模型對這些角度組合的反應無法預料，效果就崩了。
+\end{itemize}
+所以 RoPE 本身的外推能力很差。解法不是重新設計，而是在推理（或少量微調）時\textbf{調整頻率}。
+
+\subsection{位置內插（PI）}
+Chen 等（2023，Meta）的想法很直接：要讀 $s$ 倍長的文字，就把\textbf{所有}角速度除以 $s$：
+\[
+\theta_i'=\theta_i/s
+\]
+這樣長 $sL$ 的文字，轉的角度範圍跟原本長 $L$ 的文字一樣，不會出現沒見過的角度。比喻：一把 2048 格的尺，要拿來量 32768 個字，就讓每一格代表 16 個字——刻度的總範圍沒變，但每一格變粗了。他們把 LLaMA 從 2048 延長到 32768，只需要約 1000 步的微調。
+
+\textbf{問題}：快時鐘也被放慢了。以 $s=16$（MiniMind 的設定）為例：原本相鄰兩個字差 $57^\circ$（$\theta_0=1$ 弧度），除以 16 後只差 $3.6^\circ$。相鄰的字角度差變得很小，模型分辨「前一個字還是前兩個字」的能力變差。
+
+\subsection{NTK-aware：改 base}
+社群研究者（bloc97, 2023）提出：不要每個頻率都除以 $s$，而是把 base 放大：
+\[
+\text{base}'=\text{base}\cdot s^{d/(d-2)}
+\]
+這樣 $i=0$ 的最快時鐘完全不變（$\text{base}^0=1$），最慢的那個時鐘剛好放慢 $s$ 倍，中間的按比例漸變——高頻幾乎不動、低頻接近內插。這個名字來自一個叫 Neural Tangent Kernel 的理論論證，這裡只需要知道它的效果：「快的少改、慢的多改」。
+
+\textbf{手算}（MiniMind，$s=16$）：base 變成 $10^6\times16^{96/94}\approx1.70\times10^7$。第 $i$ 對的角速度被乘上 $16^{-2i/94}$：$i=0$ 乘 1（不變）、$i=24$ 乘約 0.24（約慢 4 倍）、$i=47$ 乘 $1/16$（慢 16 倍）。
+
+\begin{derivbox}[為什麼是 $s^{d/(d-2)}$]
+最慢那一對是 $i=\tfrac d2-1$，它的角速度是 $\text{base}^{-2i/d}=\text{base}^{-(d-2)/d}$。我們希望它正好變慢 $s$ 倍：
+\[
+(\text{base}')^{-(d-2)/d}=\frac{\text{base}^{-(d-2)/d}}{s}
+\]
+兩邊取 $-\tfrac{d}{d-2}$ 次方：$\text{base}'=\text{base}\cdot s^{d/(d-2)}$。$i=0$ 那一對的角速度永遠是 1，不受 base 影響。
+\end{derivbox}
+
+\subsection{YaRN：按「轉了幾圈」分三段}
+Peng 等（2023）的 YaRN 把「快的不改、慢的內插」做得更精確。關鍵量是：第 $i$ 對在原始訓練長度 $L$ 內\textbf{轉了幾圈}：
+\[
+r_i=\frac{L}{\lambda_i}=\frac{L\,\theta_i}{2\pi}
+\]
+\begin{itemize}
+  \item $r_i>\beta_{\text{fast}}$（轉了很多圈，預設 32）：完全不改。這些對負責近距離，在長文字裡也一樣用。
+  \item $r_i<\beta_{\text{slow}}$（連一圈都沒轉完，預設 1）：完全內插，角速度除以 $s$。這些就是會遇到「沒見過的角度」的對。
+  \item 中間：逐步過渡。論文的斜坡是對圈數 $r_i$ 線性；MiniMind（和 transformers 等常見實作）則對「第幾對」$i$ 線性，邊界再取整，兩者在中間段的值略有不同。
+\end{itemize}
+（論文裡這兩個門檻叫 $\alpha$、$\beta$；這裡用程式的名字 \code{beta\_slow}、\code{beta\_fast}，避免跟 3.2 節旋轉的角度撞名。）寫成公式：設 $\gamma_i$ 從 0（不改）到 1（全內插），
+\[
+\theta_i'=\theta_i\Big((1-\gamma_i)+\frac{\gamma_i}{s}\Big)
+\]
+（注意：YaRN 論文裡的 $\gamma$ 方向相反，1 代表不改。讀論文時別被搞混。）
+
+YaRN 另外在 softmax 前的分數上加了一個溫度：分數乘上 $1/t$（$t<1$，等於把分數放大一點），做法是 $q$、$k$ 各乘 $\sqrt{1/t}$。他們實驗發現這能一致地降低長文的困惑度（模型對文字有多「意外」，越低越好），經驗公式是 $\sqrt{1/t}=0.1\ln s+1$，$s=16$ 時約 1.277。常見的直覺解釋是：文字越長，attention 要分給越多字，分布容易變平，放大分數可以把它拉回來。（這跟第 6 課生成時的「溫度」是同一個概念：除以溫度來調整 softmax 的尖銳程度。）
+
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,x=0.15cm,y=3.2cm]
+  \draw[->] (0,0) -- (50,0) node[right] {第幾對 $i$};
+  \draw[->] (0,0) -- (0,1.15) node[above] {角速度乘上的倍數};
+  \foreach \x in {0,8,21,47} \draw (\x,0.02) -- (\x,-0.02) node[below] {\x};
+  \foreach \y in {0.0625,0.5,1} \draw (0.5,\y) -- (-0.5,\y) node[left] {\y};
+  \draw[thick,gray,dashed] (0,0.0625) -- (47,0.0625) node[right,font=\footnotesize] {PI};
+  \draw[thick,mmfr,domain=0:47,samples=60] plot (\x,{16^(-2*\x/94)}) node[above right,font=\footnotesize] {NTK};
+  \draw[thick,accent] (0,1) -- (8,1) -- (21,0.0625) -- (47,0.0625);
+  \node[accent,font=\footnotesize] at (30,0.35) {YaRN};
+  \draw[accent,->] (28,0.3) -- (18,0.3);
+\end{tikzpicture}
+\end{center}
+（MiniMind 的數字：$d=96$、base $=10^6$、$s=16$、$L=2048$。PI 全部除以 16；NTK 平滑下降；YaRN 第 0–8 對不改、第 21 對以後除以 16、中間線性過渡。）
+
+\begin{icbox}[YaRN ≈ 分頻段處理的時脈縮放]
+想像一組不同頻率的時鐘訊號要搬到一個「更長的時間窗」上用。高頻的時鐘在原本的窗口裡已經跑了很多週期，搬過去照跑沒問題；低頻的時鐘在原本窗口裡連一個週期都沒跑完，下游電路從沒見過它後半段的相位，所以要把它除頻，讓它在新窗口裡也只跑原本那一段相位。中間頻段則逐步過渡——就像一個分頻段的處理器，不同頻段用不同的增益。
+\end{icbox}
+
+\section{對照 MiniMind 程式碼}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的公式／概念 & 行號 & 程式碼怎麼做 \\
+\midrule
+$\theta_i=\text{base}^{-2i/d}$ & 63 & \code{1.0 / (rope\_base ** (arange(0, dim, 2) / dim))} \\
+base（\code{rope\_theta}）$=10^6$ & 29 & 設定檔預設值 \\
+YaRN 開關與參數 $s,L$ 等 & 31、32–39 & 第 31 行是開關；\code{beta\_slow=1}、\code{beta\_fast=32}、\code{factor=16}、\code{original\_max\_position\_embeddings=2048} \\
+YaRN：找出分段邊界 & 70–71 & \code{inv\_dim(b)}：「在 $L$ 內轉 $b$ 圈」是第幾對 \\
+YaRN：$\theta_i'=\theta_i((1-\gamma)+\gamma/s)$ & 72–73 & \code{ramp} 就是 $\gamma_i$ \\
+角度表 $m\theta_i$ & 74–75 & \code{torch.outer(t, freqs)} \\
+cos、sin 表 & 76–77 & 同一份表接兩次，配合前後半配對 \\
+旋轉 $R(m\theta_i)$ & 80–84 & \code{rotate\_half} + 逐元素乘加 \\
+只轉 $q$、$k$ & 119 & \code{apply\_rotary\_pos\_emb(xq, xk, ...)} \\
+建表一次、存成 buffer & 210–212 & \\
+buffer 遺失時重算 & 221–223 & 新版 transformers 載入方式的補救 \\
+位置 $m$ 從哪開始（KV cache） & 218、224 & 用 \code{start\_pos} 切表 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{角速度與角度表（第 62–78 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=62]{python}
+def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), rope_base: float = 1e6, rope_scaling: dict = None):
+    freqs, attn_factor = 1.0 / (rope_base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim)), 1.0
+\end{minted}
+\begin{itemize}
+  \item \code{torch.arange(0, 96, 2)} 是 $0,2,4,\dots,94$，也就是 $2i$；除以 \code{dim} 得 $2i/d$；\code{rope\_base ** (...)} 是 $\text{base}^{2i/d}$；取倒數就是 $\theta_i=\text{base}^{-2i/d}$。共 48 個，對應 3.4 節的 48 對。
+  \item \code{rope\_base} 由第 210 行傳入 \code{config.rope\_theta}（第 29 行，$10^6$）。
+\end{itemize}
+
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=74]{python}
+    t = torch.arange(end, device=freqs.device)
+    freqs = torch.outer(t, freqs).float()
+    freqs_cos = torch.cat([torch.cos(freqs), torch.cos(freqs)], dim=-1) * attn_factor
+    freqs_sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim=-1) * attn_factor
+    return freqs_cos, freqs_sin
+\end{minted}
+\begin{itemize}
+  \item 第 74–75 行：\code{t} 是位置 $0,1,\dots,\code{end}-1$；外積 \code{outer(t, freqs)} 是一張 \code{(end, 48)} 的表，第 $m$ 列第 $i$ 欄是 $m\theta_i$——每個位置、每一對要轉的角度。
+  \item 第 76–77 行：取 cos、sin，再把同一份 48 欄\textbf{接兩次}變成 96 欄。原因在下一小節的配對方式。
+  \item \code{end} 是 \code{max\_position\_embeddings=32768}，所以表是 \code{(32768, 96)}。注意：表的大小不代表模型能處理這麼長（第 4 節）。
+  \item \code{attn\_factor} 就是 YaRN 的溫度係數：cos、sin 同時乘它，$q$、$k$ 都被放大，分數被放大它的平方倍。MiniMind 設成 1（第 37 行），等於不用。
+\end{itemize}
+
+\subsection{旋轉本身（第 80–84 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=80]{python}
+def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
+    def rotate_half(x): return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
+    q_embed = ((q * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(q) * sin.unsqueeze(unsqueeze_dim))).to(q.dtype)
+    k_embed = ((k * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(k) * sin.unsqueeze(unsqueeze_dim))).to(k.dtype)
+    return q_embed, k_embed
+\end{minted}
+程式並沒有真的建一個 $96\times96$ 的旋轉矩陣去乘（太浪費，大部分是 0），而是用逐元素運算。關鍵在\textbf{哪兩維湊成一對}：MiniMind（以及 transformers 裡 LLaMA、Qwen 的實作）把第 $j$ 維和第 $j+48$ 維當成一對（前半配後半）。設 $x=(x_1,x_2)$，$x_1$ 是前 48 維、$x_2$ 是後 48 維：
+\[
+\text{rotate\_half}(x)=(-x_2,\ x_1)
+\]
+\begin{center}
+\begin{tikzpicture}[font=\footnotesize\sffamily,c/.style={draw,minimum width=8mm,minimum height=5mm,inner sep=0}]
+  \foreach \j in {0,1,2} {
+    \node[c,fill=accent!15] (a\j) at (\j*1.1,0.9) {\j};
+    \pgfmathtruncatemacro{\k}{\j+48}
+    \node[c,fill=mmfr!20] (b\j) at (\j*1.1,0) {\k};
+    \draw[thick,icfr] (a\j.south) -- (b\j.north);
+  }
+  \node at (3.3,0.9) {$\cdots$}; \node at (3.3,0) {$\cdots$};
+  \node[c,fill=accent!15] (a47) at (4.4,0.9) {47}; \node[c,fill=mmfr!20] (b47) at (4.4,0) {95};
+  \draw[thick,icfr] (a47.south) -- (b47.north);
+  \node[anchor=west] at (5.1,0.9) {前半 $x_1$（第 0–47 維）};
+  \node[anchor=west] at (5.1,0) {後半 $x_2$（第 48–95 維）};
+  \node[anchor=west,text=icfr] at (5.1,-0.6) {每條線連起來的兩維是一對，用同一個角度 $\phi_j$ 旋轉};
+\end{tikzpicture}
+\end{center}
+\[
+x\odot\cos+\text{rotate\_half}(x)\odot\sin=\big(\,x_1\cos\phi-x_2\sin\phi,\ \ x_2\cos\phi+x_1\sin\phi\,\big)
+\]
+對第 $j$ 對 $(x_{1,j},x_{2,j})$ 來說，這正是 $R(\phi_j)\begin{pmatrix}x_{1,j}\\x_{2,j}\end{pmatrix}$ 的展開。前半和後半要用\textbf{同一組角度} $\phi_j$，所以第 76–77 行把 48 欄的表接兩次。
+
+\begin{warnbox}[兩種配對慣例]
+RoFormer 論文用相鄰兩維一對（$x_0,x_1$、$x_2,x_3$……）。transformers 裡 LLaMA/Qwen 系列用前後半配對。兩者數學上等價（只是維度重新排列，而 $W_Q$、$W_K$ 可以學到對應的排列），但\textbf{權重不能混用}：用一種慣例訓練的模型，換另一種慣例推理會出錯。第 6 課驗證過 MiniMind 與 Qwen3 的輸出完全相同，代表兩者用的是同一種慣例。
+\end{warnbox}
+
+\subsection{在 attention 的哪一步套用（第 117–119 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=117]{python}
+        xq, xk = self.q_norm(xq), self.k_norm(xk)
+        cos, sin = position_embeddings
+        xq, xk = apply_rotary_pos_emb(xq, xk, cos, sin)
+\end{minted}
+\begin{itemize}
+  \item 第 119 行：只把 \code{xq}、\code{xk} 送去旋轉，\code{xv} 不動——對應 3.5 節「只轉 $q$、$k$」。
+  \item 在 QK-Norm（第 117 行）\textbf{之後}才轉。QK-Norm 是對每個頭的 $q$、$k$ 做 RMSNorm（第 1 課），把大小拉回固定尺度，第 8 課會詳細講。旋轉不改變長度，所以兩者順序對「長度」沒影響；但 QK-Norm 的可學習權重是逐維相乘的，跟旋轉不能交換，所以順序是模型定義的一部分。
+  \item 這時 \code{xq} 的形狀是 \code{(B, T, 8, 96)}，\code{cos} 是 \code{(T, 96)}；\code{unsqueeze(1)} 變成 \code{(T, 1, 96)}，廣播到 8 個頭——每個頭用同一組角度。\code{xk} 只有 4 個頭（\code{(B, T, 4, 96)}，GQA，第 8 課），也用同一組角度。
+  \item 每一層的 \code{Attention} 都會執行這幾行：RoPE 在每一層都套用（3.5 節）。
+\end{itemize}
+
+\subsection{位置從哪裡開始（第 218、224 行）}
+\begin{minted}[fontsize=\footnotesize]{python}
+start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
+position_embeddings = (self.freqs_cos[start_pos:start_pos + seq_length], self.freqs_sin[start_pos:start_pos + seq_length])
+\end{minted}
+\code{start\_pos} 是 KV cache 裡已經有幾個位置（第 218 行）。生成時每次只送 1 個新字，它的位置 $m$ 是 \code{start\_pos}，不是 0。cache 裡的 $K$ 是\textbf{已經轉過}的（第 123 行在第 119 行之後才存），舊位置不用再轉。這正是 RoPE 方便的地方：每個字的旋轉只跟自己的位置有關，算一次就固定了。
+
+\subsection{YaRN（第 69–73 行）}
+第 64–68 行只是從 \code{rope\_scaling} 字典讀出參數，真正的計算在下面幾行：
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=69]{python}
+        if end / orig_max > 1.0:
+            inv_dim = lambda b: (dim * math.log(orig_max / (b * 2 * math.pi))) / (2 * math.log(rope_base))
+            low, high = max(math.floor(inv_dim(beta_fast)), 0), min(math.ceil(inv_dim(beta_slow)), dim // 2 - 1)
+            ramp = torch.clamp((torch.arange(dim // 2, device=freqs.device).float() - low) / max(high - low, 0.001), 0, 1)
+            freqs = freqs * (1 - ramp + ramp / factor)
+\end{minted}
+\begin{itemize}
+  \item 第 70 行的 \code{inv\_dim(b)}：解 $r_i=b$，也就是「在原始長度 $L$ 內剛好轉 $b$ 圈」的是第幾對。推導：$r_i=L\theta_i/2\pi=b$，代入 $\theta_i=\text{base}^{-2i/d}$，取對數得 $i=\dfrac{d\ln\big(L/(2\pi b)\big)}{2\ln\text{base}}$，正是這行程式。
+  \item 第 71 行：轉 32 圈的那一對當 \code{low}（往下取整），轉 1 圈的那一對當 \code{high}（往上取整）。代入 $L=2048$、$d=96$、base $=10^6$：\code{inv\_dim(32)}$\approx8.06$、\code{inv\_dim(1)}$\approx20.1$，所以 \code{low=8}、\code{high=21}。
+  \item 第 72 行：\code{ramp} 就是 $\gamma_i$——第 \code{low} 對以前是 0、第 \code{high} 對以後是 1、中間線性。
+  \item 第 73 行：$\theta_i'=\theta_i\big((1-\gamma_i)+\gamma_i/s\big)$，一字不差。結果：第 0–8 對不變，第 21–47 對除以 16，第 9–20 對逐步過渡。
+  \item 第 69 行：只有在表的長度（32768）超過原始長度（2048）時才做。
+\end{itemize}
+\textbf{$L$ 到底是多少？}YaRN 的 $L$ 應該是模型\textbf{真正訓練過}的長度。MiniMind 的設定檔寫 \code{original\_max\_position\_embeddings=2048}，但實際預訓練長度是 340、SFT 是 768（3.6 節）。照 340 來算，第 14–20 對其實沒轉完一圈，YaRN 卻把它們當成「轉過不少圈」只部分內插。這是設定上的簡化，不影響你理解方法本身（習題 8 請你用 $L=340$ 重算）。
+
+這個功能預設關閉，推理時用 \code{eval\_llm.py --inference\_rope\_scaling} 開啟（它的說明文字寫「4 倍」，但設定裡的 \code{factor} 其實是 16）。要注意：YaRN \textbf{只解決位置編碼的問題}，模型仍然沒學過長文章的內容組織方式；「讀得進更長的輸入」不等於「長文能力好」。
+
+\section{實作}
+\code{lab.ipynb} 共 6 題：
+\begin{enumerate}
+  \item 二維旋轉後的內積只跟角度差有關（3.2 節）。
+  \item 手寫 cos／sin 表，跟 MiniMind 的 \code{precompute\_freqs\_cis} 比對（第 5.1 節）。
+  \item 手寫 \code{rotate\_half} 與旋轉，跟 MiniMind 比對（第 5.2 節）。
+  \item 96 維的分數也只跟相對距離有關（3.4 節）。
+  \item 算出並畫出 48 對的波長（3.6 節）。
+  \item 親手算出 YaRN 的 \code{low}／\code{high} 並驗證縮放結果（4.4 節、5.5 節）。
+\end{enumerate}
+
+\section{習題}
+\begin{enumerate}
+  \item 學習的位置表為什麼不能處理超過「最大長度」的文字？就算把表加大，為什麼還是不行？
+  \item 用和角公式自己驗證 $R(\alpha)R(\beta)=R(\alpha+\beta)$。
+  \item 3.2 節的手算例子裡，如果 $q$ 在位置 1、$k$ 在位置 0（$k$ 在 $q$ 前面），內積是多少？跟 $q$ 在位置 0、$k$ 在位置 1 一樣嗎？把 $k$ 換成 $(0,1)$ 再算一次兩種情況。這說明 RoPE 能不能分辨「在前面」和「在後面」？（提示：$\cos$ 是偶函數，$\sin$ 是奇函數。）
+  \item RoPE 為什麼不轉 $v$？如果也轉 $v$，attention 的輸出會怎樣？
+  \item 如果 MiniMind 把 base 從 $10^6$ 改成 $10^4$，最慢那一對的波長變成多少？預訓練長度 340 內，會有幾對轉完一圈？
+  \item 位置內插把所有 $\theta_i$ 除以 16，最快那一對相鄰兩個字的角度差從多少變成多少？為什麼這是壞事？
+  \item 用 NTK 公式算：base $=10^4$、$d=96$、$s=16$，新的 base 是多少？
+  \item 如果 YaRN 的 $L$ 改成 MiniMind 真正的預訓練長度 340，\code{low}、\code{high} 會變成多少？
+  \item 位置編碼裡，哪些方法在使用 KV cache 時特別方便？學習的位置表、T5 偏置、RoPE 各需要存什麼？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Vaswani et al., \emph{Attention Is All You Need}, 2017.——第 3.5 節，正弦位置編碼。
+  \item Shaw, Uszkoreit, Vaswani, \emph{Self-Attention with Relative Position Representations}, 2018.
+  \item Raffel et al., \emph{Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer}（T5）, 2019.——相對位置偏置。
+  \item Press, Smith, Lewis, \emph{Train Short, Test Long: Attention with Linear Biases Enables Input Length Extrapolation}（ALiBi）, 2021.
+  \item Su et al., \emph{RoFormer: Enhanced Transformer with Rotary Position Embedding}, 2021.——RoPE 原始論文。
+  \item Chen et al., \emph{Extending Context Window of Large Language Models via Positional Interpolation}, 2023.
+  \item Peng et al., \emph{YaRN: Efficient Context Window Extension of Large Language Models}, 2023.
+  \item EleutherAI 部落格〈Rotary Embeddings: A Relative Revolution〉（\url{https://blog.eleuther.ai/rotary-embeddings/}）：圖解 RoPE。
+\end{itemize}
+
+\end{document}

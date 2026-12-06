@@ -1,0 +1,315 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+\renewcommand{\lecturechapter}{第 3 章 訓練}
+
+\begin{document}
+\makelecturetitle{11}{SFT 監督式微調}{從「會接話」到「會回答」：指令微調的原理、資料與限制}{6–8 小時}
+
+\begin{goals}
+  \item 說得出預訓練模型為什麼還不會當助手，以及 SFT 要補的是什麼
+  \item 從機率推導出「只對回答算 loss」：它其實就是在學條件機率 $p(\text{回答}\mid\text{問題})$
+  \item 認識指令微調的演進：FLAN、InstructGPT、Self-Instruct／Alpaca、LIMA、推理資料的蒸餾
+  \item 理解 SFT 學到的是什麼（格式？知識？），以及它的極限——為什麼之後還需要 DPO 與強化學習
+  \item 理解災難性遺忘，以及 SFT 的學習率為什麼比預訓練小 50 倍
+  \item 逐行對照 MiniMind 的 \code{SFTDataset} 與 \code{train\_full\_sft.py}
+\end{goals}
+
+\textbf{先修}：第 3 課（AdamW）、第 4 課（交叉熵、label 的 $-100$）、第 5 課（機率的鏈鎖律、teacher forcing）、第 6 課（對話模板）、第 10 課（預訓練與訓練主程式）。
+
+\section{問題：會接話，不會回答}
+
+\subsection{base model 的樣子}
+預訓練完的模型（base model，第 10 課）很會「接龍」。給它「為什麼天空是藍色的？」，它可能接著寫「為什麼草是綠色的？為什麼……」——網路文章裡，一個問題後面常常接著更多問題（例如常見問題集）。它從來沒被教過「有人問、我來答」這個規矩，也不知道答完要停下來。
+
+\subsection{SFT 要補什麼}
+\textbf{一句話}：用大量「問題 → 好的回答」的範例繼續訓練，讓模型學會當一個助手。
+
+SFT（Supervised Fine-Tuning，監督式微調）要教會模型：
+\begin{itemize}
+  \item \textbf{格式}：認得對話模板裡誰是使用者、誰是助手；在助手的位置開始回答；答完寫出結束符號 \code{<|im\_end|>} 停下來（第 6 課：生成時抽到它就結束）。
+  \item \textbf{行為}：照著指令做事（翻譯、摘要、寫程式……）、回答的長度與語氣、必要時先思考、會呼叫工具（模型輸出一段特定格式的文字，例如「查天氣：台北」，由外部程式真的去執行，再把結果餵回給模型，5.3 節）。
+  \item \textbf{知識}：大規模的 SFT 資料本身也帶有大量知識（README 的實驗討論也指出 SFT 資料會繼續灌輸知識）。
+\end{itemize}
+「讓模型的行為符合人類的期望」統稱\textbf{對齊}（alignment）。SFT 是對齊的第一步；第 14 課的 DPO、第 15 課的強化學習是接下來的步驟。
+
+比喻：預訓練像讓一個人讀遍整座圖書館，他知道很多，但沒學過怎麼跟人對話；SFT 像給他看幾十萬段「客服範例對話」，讓他學會「被問了什麼，該怎麼回」。
+
+\section{原理：只對回答算 loss}
+
+\subsection{SFT 的 loss 跟預訓練一模一樣}
+仍然是「猜下一個字」的交叉熵（第 4 課），程式完全相同（\code{model\_minimind.py} 第 256–257 行）。不同的只有兩件事：資料是對話，以及\textbf{哪些位置要算 loss}。
+
+\subsection{從聯合機率到條件機率}
+把一段對話拆成兩部分：前面的提示 $x$（system 訊息——放在對話最前面、給模型的身分或規則說明；使用者的問題；模板的角色標記），後面的回答 $y=(y_1,\dots,y_m)$。我們想要的是：\textbf{給定問題，產生好的回答}，也就是最大化條件機率 $p(y\mid x)$。
+
+\begin{derivbox}[為什麼只算回答部分的 loss]
+預訓練的 loss 是整段文字的 $-\log p(x,y)$。用機率的乘法規則拆開：
+\[
+\log p(x,y)=\underbrace{\log p(x)}_{\text{問題本身有多常見}}+\underbrace{\log p(y\mid x)}_{\text{給定問題，寫出這個回答的機率}}
+\]
+第一項是「模型能不能猜出使用者會問什麼」——這不是我們要的：助手不需要學會模仿使用者發問。我們只要第二項。再用第 5 課機率的鏈鎖律（乘法規則）把它拆成一個字一個字：
+\[
+\log p(y\mid x)=\sum_{t=1}^{m}\log p(y_t\mid x,\,y_{<t})
+\]
+每一項都是「看著問題和前面已經寫的回答，猜回答的下一個字」——正是模型在回答那些位置上的輸出。所以 SFT 的 loss 就是：\textbf{在回答的每個位置算交叉熵，問題部分的位置不算}。實作上，把問題部分的 label 設成 $-100$（第 4 課：\code{F.cross\_entropy} 會跳過它們），再對剩下的 token 取平均（2.4 節）。
+
+\textbf{手算}：一段對話的問題是 1 個 token $Q$、回答是 2 個 token $A_1A_2$。設 $p(Q)=0.01$、$p(A_1\mid Q)=0.5$、$p(A_2\mid Q,A_1)=0.8$。預訓練的做法要加總 $-\ln0.01-\ln0.5-\ln0.8\approx4.61+0.69+0.22=5.52$；SFT 只算回答的 $0.69+0.22=0.91$——問題那一項 4.61 被丟掉了。
+\end{derivbox}
+
+注意：問題部分仍然要\textbf{送進模型}——它是條件、是上下文，回答的每個字都要靠 attention 看著它。只是模型在問題位置「猜下一個字」的結果不拿來評分。
+
+\begin{icbox}[loss mask ≈ 只在 valid 的 cycle 比對]
+寫 testbench 時，你只在輸出 valid 拉高的 cycle 比對結果，其他 cycle 的輸出是 don't care。SFT 的 $-100$ 就是 don't care：輸入照樣送進去，但只有回答部分的輸出被拿來比對。
+\end{icbox}
+
+\subsection{手算：哪些 token 有 label}
+一段兩輪的對話套用模板（第 6 課）之後是這樣（\code{[ ]} 括起來的 token 有 label，其他都是 $-100$；這裡假設空的思考標籤已被刪掉，見 5.4 節，若保留，它們也在回答範圍內、也算 loss）。Q1、A1 只是佔位的文字，tokenizer 剛好把 A1 切成 A、1 兩個 token：
+\begin{minted}{text}
+<|im_start|>user\nQ1<|im_end|>\n<|im_start|>assistant\n[A][1][<|im_end|>][\n]
+<|im_start|>user\nQ2<|im_end|>\n<|im_start|>assistant\n[A][2][<|im_end|>][\n]
+\end{minted}
+\begin{itemize}
+  \item \textbf{使用者的問題、system、角色標記都不算}。
+  \item \textbf{結尾的 \code{<|im\_end|>} 要算}：這樣模型才學得會「答完就停」。如果不算，模型永遠不知道何時該結束。後面的換行也一起算，因為程式把結束標記定義成 \code{<|im\_end|>\textbackslash n} 兩個 token（8.3 節）。
+  \item \textbf{多輪對話的每一段回答都算}：第二段回答的條件是「第一輪問答 + 第二個問題」。
+  \item 別忘了第 4 課的錯位：label 放在位置 $j$，是由位置 $j-1$ 的輸出負責預測的。所以「回答的第一個字」是由 \code{assistant\textbackslash n} 的換行那個位置負責的。
+\end{itemize}
+\begin{center}\small
+\begin{tabular}{cccl}
+\toprule
+位置 & 輸入的 token & 這個位置的 label & 在算 loss 時，由哪個位置的輸出負責預測 \\
+\midrule
+$j-1$ & \code{\textbackslash n}（\code{assistant} 後面） & $-100$ & — \\
+$j$ & A & A & 位置 $j-1$ 的輸出要猜出 A \\
+$j+1$ & 1 & 1 & 位置 $j$ 的輸出要猜出 1 \\
+$j+2$ & \code{<|im\_end|>} & \code{<|im\_end|>} & 位置 $j+1$ 的輸出要猜出結束標記 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{平均的方式}
+\code{F.cross\_entropy} 對整個 batch 裡\textbf{所有有 label 的 token} 取平均，而不是先對每段對話平均、再對對話平均。\textbf{手算}：一個 batch 兩段對話，A 的回答 2 個 token、每個 loss 1.0；B 的回答 8 個 token、每個 loss 2.0。token 平均是 $(2\times1+8\times2)/10=1.8$；如果先對每段平均再平均，是 $(1+2)/2=1.5$。差別在於：\textbf{長的回答占的比重比較大}。這是大多數實作的預設做法，不是唯一的選擇。
+
+\section{演進}
+
+\begin{histbox}[指令微調的發展]
+\textbf{2021：FLAN 與 T0。}Wei 等人（Google, FLAN）把六十多個現成的自然語言處理（NLP）資料集（翻譯、問答、分類……）都改寫成「自然語言指令 + 答案」的格式，拿來微調一個 1370 億參數的預訓練模型。結果模型在\textbf{沒看過的任務}上也能照著指令做，這叫\textbf{指令微調}（instruction tuning）。Sanh 等人的 T0 也在同時期做了類似的事。
+
+\textbf{2022：InstructGPT。}Ouyang 等人（OpenAI）請標註人員撰寫提示（一部分取自 API 使用者），並寫出示範回答，用約 1.3 萬筆資料做 SFT；之後再訓練一個「替回答打分數」的獎勵模型，並用強化學習進一步調整（第 14、15 課）。最驚人的結果：經過這套流程的 13 億參數模型，人類評估者比較喜歡它的回答，勝過 1750 億參數的原版 GPT-3。ChatGPT 沿用了同一套方法。
+
+\textbf{2022–2023：讓模型自己產生資料。}人工寫示範回答很貴。Self-Instruct（Wang 等, 2022）讓模型自己生成新的指令與回答再拿來訓練。Stanford 的 Alpaca（2023）用這個方法，從 OpenAI 的模型產生 5.2 萬筆資料微調 LLaMA-7B，成本不到 600 美元。Vicuna 則用使用者分享的約 7 萬段 ChatGPT 對話。這類「用強模型的輸出教小模型」本質上是\textbf{蒸餾}（第 13 課）。
+
+\textbf{2023：LIMA——少而精。}Zhou 等人只用 \textbf{1000 筆}精心挑選的資料微調 650 億參數的 LLaMA，效果就相當不錯。他們提出「表面對齊假說」（superficial alignment hypothesis）：模型的知識與能力幾乎都在預訓練學到了，SFT 主要是教它\textbf{用什麼格式和風格}跟人互動。
+
+\textbf{2022–2025：思考過程。}Wei 等人（2022）發現讓模型先寫出推理步驟（chain of thought，思維鏈）再回答，能大幅提升推理題的表現。DeepSeek-R1（2025）用強化學習（加上少量的冷啟動 SFT）訓練出會長篇思考的模型，再用它整理出約 80 萬筆資料（其中約 60 萬筆是含思考過程的推理資料）拿來 SFT 小模型，小模型的推理能力也大幅提升。MiniMind 的 SFT 資料裡也有這類思考資料。
+\end{histbox}
+
+\section{SFT 學到了什麼，又學不到什麼}
+
+\subsection{格式與知識}
+LIMA 的「表面對齊假說」和 README 的說法（大規模 SFT 也灌輸知識）並不矛盾：SFT 資料少時，主要教格式；資料多時，也會順便教知識。不過，知識的\textbf{主要}來源仍然是預訓練——一般相信，SFT 很難教會模型預訓練時完全沒見過的大量新知識。
+
+\subsection{SFT 的極限}
+\begin{enumerate}
+  \item \textbf{只有正面範例}：SFT 只告訴模型「這樣答是對的」，從不告訴它「這樣答是錯的」。兩個都說得通的回答，哪個比較好？SFT 沒辦法表達這種\textbf{偏好}。這是第 14 課 DPO 要解決的問題。
+  \item \textbf{上限是示範者}：模型在模仿示範的回答，很難比示範者更好。要超越，需要能評分的訊號（例如答案對不對），讓模型自己嘗試、從結果學習——第 15 課的強化學習。
+  \item \textbf{可能鼓勵瞎掰}：如果 SFT 資料要求模型回答它根本不知道的事實，模型學到的可能是「不知道也要說得像真的」。Gekhman 等人（2024）的實驗發現，用含有\textbf{新知識}的資料微調，模型學得比較慢，而且學會之後更容易產生幻覺（hallucination：一本正經地說出錯誤的事實）。
+  \item \textbf{訓練與使用的落差}：訓練時，回答的每個字都看著\textbf{正確的}前文（teacher forcing，第 5 課）；使用時，前文是模型自己寫的，一旦寫錯一個字，後面就在沒見過的情況下繼續寫，錯誤可能越滾越大（exposure bias）。
+\end{enumerate}
+
+\section{資料}
+
+\subsection{格式}
+MiniMind 的 SFT 資料每行一段對話（README「SFT 數據」一節）：
+\begin{minted}{text}
+{"conversations": [
+  {"role": "user", "content": "你好"},
+  {"role": "assistant", "content": "你好！"},
+  {"role": "user", "content": "再見"},
+  {"role": "assistant", "content": "再見！"}
+]}
+\end{minted}
+訊息還可以有三個額外欄位：
+\begin{itemize}
+  \item \code{reasoning\_content}（assistant）：思考過程，模板會把它放進 \code{<think>...</think>}。
+  \item \code{tools}（system）：可用工具的說明，JSON 字串。
+  \item \code{tool\_calls}（assistant）：模型要呼叫的工具與參數。
+\end{itemize}
+另外 \code{role: "tool"} 的訊息放工具執行的結果。
+
+\subsection{對話模板}
+同一段對話要變成一個字串才能送進模型，這個規則叫\textbf{對話模板}（chat template，第 6 課）。MiniMind 用的是 ChatML 風格（OpenAI 在 2023 年提出）：每則訊息包在 \code{<|im\_start|>角色\textbackslash n}…\code{<|im\_end|>\textbackslash n} 之間。模板是訓練和推理之間的「協定」，兩邊必須完全一致（第 7 節的實驗）。
+
+\subsection{思考與工具}
+\begin{itemize}
+  \item \textbf{思考}：assistant 帶 \code{reasoning\_content} 時，模板輸出 \code{<think>\textbackslash n思考內容\textbackslash n</think>\textbackslash n\textbackslash n回答}。思考也在回答範圍內，\textbf{也算 loss}：模型同時學「怎麼想」和「怎麼答」。沒有思考內容時，模板放一組空的 \code{<think>\textbackslash n\textbackslash n</think>\textbackslash n\textbackslash n}。
+  \item \textbf{工具呼叫}：assistant 的 \code{tool\_calls} 寫成 \code{<tool\_call>\textbackslash n\{"name": ..., "arguments": ...\}\textbackslash n</tool\_call>}，在回答範圍內，\textbf{算 loss}——模型因此學會發出呼叫。工具執行的結果（\code{role: "tool"}）被模板寫成 \textbf{user 角色}底下的 \code{<tool\_response>...</tool\_response>}，\textbf{不算 loss}：工具的回傳值是外部給的，模型不該學「捏造工具結果」。
+\end{itemize}
+README 說明 SFT 主線資料已混入約 10 萬條作者用 Qwen3-4B 合成的工具呼叫樣本，以及 Qwen3 系列的思考資料。
+
+\subsection{資料增強：讓模型見過各種格式}
+MiniMind 在讀資料時做了兩種隨機處理（程式見 8.2 節）：
+\begin{itemize}
+  \item 沒有 system 訊息、也沒有工具的對話，以 20\% 的機率隨機加上一句 system prompt（例如「你是 minimind，一個小巧但有用的語言模型。」），讓模型同時見過有、沒有 system 的情況。
+  \item 空的思考標籤 \code{<think>\textbackslash n\textbackslash n</think>\textbackslash n\textbackslash n}，以 80\% 的機率整個刪掉。所以沒有思考內容的樣本中，只有約 20\% 保留空標籤（有思考內容的永遠保留非空的 \code{<think>}）。
+\end{itemize}
+
+\section{訓練設定與災難性遺忘}
+
+\begin{center}\small
+\begin{tabular}{lcc}
+\toprule
+ & 預訓練 & SFT \\
+\midrule
+學習率 & $5\times10^{-4}$ & $1\times10^{-5}$ \\
+batch size × 梯度累積 & $32\times8$ & $16\times1$ \\
+\code{max\_seq\_len} & 340 & 768 \\
+起始權重 & 隨機 & 預訓練的權重 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{學習率為什麼小 50 倍？}50 這個數字是經驗調出來的，不是推導出來的；但「要小很多」有明確的理由。模型已經從預訓練學到大量東西，SFT 只想在這個基礎上\textbf{微調}行為。神經網路有一個著名的弱點：用新資料訓練時，會把舊的能力洗掉，叫做\textbf{災難性遺忘}（catastrophic forgetting，McCloskey \& Cohen, 1989）。人學了新東西，舊東西大致還在；神經網路的知識分散存在同一批權重裡，新資料的梯度一推，舊知識依賴的權重也跟著被改。
+
+一個粗略的估算：AdamW 每一步每個參數大約移動學習率那麼多（第 3 課）。學習率 $5\times10^{-4}$、走一萬步，參數可能被推動到 $5$ 的量級——遠大於第 5 課初始化的 0.02，等於把模型重新寫過；學習率 $10^{-5}$ 則最多到 $0.1$ 的量級。（一萬步是假設的數字；實際上每一步的方向會變、互相抵消，移動量遠小於這個上限，這只是說明數量級的差距。預訓練從隨機出發，本來就應該大幅移動；SFT 的問題是它不該把已經學好的東西重寫一遍。）
+
+\textbf{batch 為什麼也變小？}有效 batch 從 $32\times8=256$ 降到 $16\times1=16$。SFT 的資料比預訓練少很多，小 batch 代表同樣的資料可以更新更多次；對話也比較長（768），每個 batch 的記憶體用量比較大。這同樣是經驗設定。
+
+\textbf{其他差異}：對話（尤其是多輪、帶思考或工具的）比預訓練的片段長，所以 \code{max\_seq\_len} 變成 768。檔名裡的 \code{full} 代表\textbf{全參數}微調——所有參數都會更新；第 12 課的 LoRA 則只更新一小部分，也是減輕遺忘的一種方法。
+
+\section{推理格式要跟訓練格式一致}
+這是 lab 第 4 題的實驗。為了在 CPU 上幾秒鐘跑完，這裡不是從預訓練權重開始，而是從零訓練一個 1.26M 參數的小模型，只借用 \code{SFTDataset} 的 loss mask 與隨機處理來示範「格式」的效應。資料是 12 段簡單對話（8 種問法問身分、4 題常識），各重複 8 次、訓練 15 個 epoch，再用兩種提示詢問\textbf{訓練資料裡一模一樣的問題}：
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+問題 & 提示\textbf{含}空 \code{<think></think>}（模板預設） & 提示\textbf{不含}空標籤 \\
+\midrule
+水的化學式是什麼？ & 「水」加一堆換行，反覆 & 水的化學式是 H2O。 \\
+天空是什麼顏色？ & 「天」加一堆換行，反覆 & 天空通常是藍色的。 \\
+中國的首都是哪裡？ & 正確 & 正確 \\
+你是誰？ & 正確 & 正確 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+（實際問句是簡體，這裡改寫成繁體；第 4 題常識「1 加 1」沒有列出。）原因：80\% 的訓練樣本把空的思考標籤刪掉了，「空標籤之後接答案」的格式出現的次數只有無標籤格式的約 1/4；資料又只有 12 段，模型對這種格式學得不夠牢。推理時模板卻預設加上它——輸入落在模型較少見過的情況，輸出就容易壞掉（3 題常識壞了 2 題，不是每題都壞）。
+
+真正的 MiniMind SFT 資料有上百萬段，20\% 也是大量的樣本，兩種格式模型都很熟。但道理是通用的：\textbf{推理時的輸入格式，要是模型在訓練時充分見過的格式}。這也呼應 5.2 節：模板是協定，收發雙方的版本要一致。
+
+\section{對照 MiniMind 程式碼}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 程式碼怎麼做 \\
+\midrule
+隨機加 system prompt & \code{lm\_dataset.py} 9–29 & 20\%，含工具的對話不處理 \\
+隨機刪空思考標籤 & \code{lm\_dataset.py} 31–38 & 80\% \\
+讀資料、宣告欄位 & \code{lm\_dataset.py} 66–67 & \code{reasoning\_content}、\code{tools}、\code{tool\_calls} \\
+回答的開頭／結尾標記 & \code{lm\_dataset.py} 68–69 & \code{<|im\_start|>assistant\textbackslash n}、\code{<|im\_end|>\textbackslash n} \\
+套用對話模板 & \code{lm\_dataset.py} 74–89 & \code{apply\_chat\_template} \\
+只對回答算 loss（$-100$） & \code{lm\_dataset.py} 91–107 & \code{generate\_labels} \\
+一筆資料的流程 & \code{lm\_dataset.py} 109–122 & \\
+跳過 $-100$ 的交叉熵 & \code{model\_minimind.py} 256–257 & \code{ignore\_index=-100} \\
+SFT 的超參數 & \code{train\_full\_sft.py} 80–96 & \\
+換成 SFT 資料集 & \code{train\_full\_sft.py} 130 & 其餘跟預訓練完全相同 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{\code{train\_full\_sft.py}：只有資料和超參數不同}
+把 \code{train\_full\_sft.py} 跟第 10 課的 \code{train\_pretrain.py} 並排比較：\code{train\_epoch}（第 24–72 行）邏輯完全相同（只有一行排版不同），主程式的 9 個步驟也一樣。差別只有：
+\begin{itemize}
+  \item 第 80–81、86、92 行：batch 16、學習率 $10^{-5}$、不做梯度累積、長度 768（第 6 節的表）。
+  \item 第 95–96 行：資料改成 \code{sft\_t2t\_mini.jsonl}；\code{from\_weight='pretrain'}——從預訓練的權重開始。
+  \item 第 130 行：資料集換成 \code{SFTDataset}。
+\end{itemize}
+這正好呼應 2.1 節：SFT 跟預訓練的差別\textbf{全部}在資料，loss 和訓練迴圈完全相同。
+
+\subsection{一筆資料的處理流程（\code{lm\_dataset.py} 第 109–122 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=109]{python}
+    def __getitem__(self, index):
+        sample = self.samples[index]
+        conversations = pre_processing_chat(sample['conversations'])
+        prompt = self.create_chat_prompt(conversations)
+        prompt = post_processing_chat(prompt)
+        input_ids = self.tokenizer(prompt).input_ids[:self.max_length]
+        input_ids += [self.tokenizer.pad_token_id] * (self.max_length - len(input_ids))
+        labels = self.generate_labels(input_ids)
+\end{minted}
+\begin{enumerate}
+  \item 第 111 行 \code{pre\_processing\_chat}（第 9–29 行）：第 26–28 行，沒有 system 時以 \code{add\_system\_ratio=0.2} 的機率加一句；第 11 行，含工具的對話直接跳過、原封不動。
+  \item 第 112 行：\code{create\_chat\_prompt}（第 74–89 行）把 \code{tools}、\code{tool\_calls} 從 JSON 字串轉回物件，交給 tokenizer 的 \code{apply\_chat\_template} 產生模板字串（5.2 節）。\code{add\_generation\_prompt=False}：訓練時回答已經在資料裡，不需要在最後再加一個「請助手開始回答」的開頭。
+  \item 第 113 行 \code{post\_processing\_chat}（第 31–38 行）：第 35 行 \code{random.random() > empty\_think\_ratio}（預設 0.2）為真（80\% 機率）時，第 37 行把所有空的思考標籤刪掉。
+  \item 第 114–115 行：tokenize、截斷到 \code{max\_length}、補 padding。這個 tokenizer 不會自動加開始符號——模板字串本身就以 \code{<|im\_start|>} 開頭。
+  \item 第 116 行：產生 labels，也就是第 2 節推導的 loss mask。
+\end{enumerate}
+注意：每次讀同一筆資料，隨機處理都會重新抽一次，所以同一段對話在不同 epoch 可能以不同的樣子出現。
+
+\subsection{\code{generate\_labels}：第 2 節推導的實作（第 91–107 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=91]{python}
+    def generate_labels(self, input_ids):
+        labels = [-100] * len(input_ids)
+        i = 0
+        while i < len(input_ids):
+            if input_ids[i:i + len(self.bos_id)] == self.bos_id:
+                start = i + len(self.bos_id)
+                end = start
+                while end < len(input_ids):
+                    if input_ids[end:end + len(self.eos_id)] == self.eos_id:
+                        break
+                    end += 1
+                for j in range(start, min(end + len(self.eos_id), self.max_length)):
+                    labels[j] = input_ids[j]
+                i = end + len(self.eos_id) if end < len(input_ids) else len(input_ids)
+            else:
+                i += 1
+        return labels
+\end{minted}
+\code{self.bos\_id} 是 \code{<|im\_start|>assistant\textbackslash n} 的 token 序列（第 68 行，5 個 token），\code{self.eos\_id} 是 \code{<|im\_end|>\textbackslash n}（第 69 行，2 個 token）。注意：這裡的 bos／eos 是「回答的開頭／結尾標記」，不是第 4 課那個單一的開始符號、結束符號。
+\begin{itemize}
+  \item 第 92 行：所有位置先設成 $-100$——預設「不算」，對應推導裡丟掉 $\log p(x)$ 的那一項。padding 也因此自然不算 loss。
+  \item 第 95 行：掃描序列，找到一個回答的開頭標記。
+  \item 第 96–101 行：從標記\textbf{之後}開始（標記本身是模板固定的，不用學），往後找結束標記。
+  \item 第 102–103 行：從開頭到結束標記\textbf{包含它}，把 label 設成原本的 token——對應推導裡的 $\sum_t\log p(y_t\mid x,y_{<t})$，以及 2.3 節「結尾的 \code{<|im\_end|>} 要算」。\code{min(..., self.max\_length)} 處理回答被截斷的情況。
+  \item 第 104 行：跳到這段回答之後繼續找下一段——多輪對話的每一段回答都會被標記。
+\end{itemize}
+思考內容、工具呼叫都在 \code{<|im\_start|>assistant\textbackslash n} 與 \code{<|im\_end|>} 之間，所以自動被標記為要算 loss；工具結果在 user 角色裡，自動不算（5.3 節）。這個函式不需要知道「思考」「工具」是什麼——模板把它們放在對的位置，loss mask 就自然正確。
+
+\subsection{loss 本身（\code{model\_minimind.py} 第 256–257 行）}
+跟預訓練完全相同的那兩行：logits 與 labels 錯開一格算交叉熵，\code{ignore\_index=-100} 跳過 $-100$ 的位置，並對剩下的 token 取平均（2.4 節）。
+
+\section{實作}
+\code{lab.ipynb} 共 4 題：
+\begin{enumerate}
+  \item 看各種對話（多輪、思考、工具）套用模板後的樣子（第 5 節）。
+  \item 用真正的 \code{SFTDataset} 標出哪些 token 算 loss（第 2 節、8.3 節）。
+  \item 觀察隨機的前後處理：多跑幾次，看 system prompt 和空思考標籤出現的比例（5.4 節、8.2 節）。
+  \item 從零做一次迷你 SFT，重現「格式不一致」的現象（第 7 節）。
+\end{enumerate}
+
+\section{習題}
+\begin{enumerate}
+  \item 如果 SFT 時把使用者的問題也算 loss，模型會多學到什麼？為什麼通常不希望這樣？
+  \item 如果結尾的 \code{<|im\_end|>} 不算 loss，模型生成時會出現什麼問題？
+  \item 用 2.4 節的例子：如果想讓每段對話的權重相同（不論回答長短），loss 要怎麼算？
+  \item 工具執行的結果為什麼不算 loss？如果算了，模型可能學會什麼壞習慣？
+  \item 用 LIMA 的「表面對齊假說」解釋：為什麼 1000 筆精選資料就能讓模型學會對話？這個假說的限制是什麼？
+  \item 用自己的話說明：為什麼 SFT 很難讓模型超越示範者？
+  \item 學習率 $10^{-5}$ 走 1 萬步，依第 6 節的粗略估算，每個參數最多移動多少？跟初始化的標準差 0.02 比如何？
+  \item \code{generate\_labels} 怎麼知道哪裡是思考、哪裡是工具呼叫？它其實需要知道嗎？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Wei et al., \emph{Finetuned Language Models Are Zero-Shot Learners}（FLAN）, 2021.
+  \item Ouyang et al., \emph{Training Language Models to Follow Instructions with Human Feedback}（InstructGPT）, 2022.
+  \item Wang et al., \emph{Self-Instruct: Aligning Language Models with Self-Generated Instructions}, 2022；Taori et al., \emph{Alpaca}, 2023.
+  \item Zhou et al., \emph{LIMA: Less Is More for Alignment}, 2023.
+  \item Wei et al., \emph{Chain-of-Thought Prompting Elicits Reasoning in Large Language Models}, 2022.
+  \item DeepSeek-AI, \emph{DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning}, 2025.
+  \item Gekhman et al., \emph{Does Fine-Tuning LLMs on New Knowledge Encourage Hallucinations?}, 2024.
+  \item McCloskey \& Cohen, \emph{Catastrophic Interference in Connectionist Networks}, 1989.
+\end{itemize}
+
+\end{document}

@@ -1,0 +1,306 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+\renewcommand{\lecturechapter}{第 4 章 進階訓練}
+
+\begin{document}
+\makelecturetitle{12}{LoRA 與參數高效微調}{只訓練一小撮參數：低秩假設、初始化、縮放與合併}{5–6 小時}
+
+\begin{goals}
+  \item 說得出全參數微調的三個成本：記憶體、儲存、遺忘
+  \item 認識參數高效微調（PEFT）的家族：adapter、prefix／prompt tuning、BitFit、LoRA、QLoRA
+  \item 理解「矩陣的秩」與「低秩」，以及 LoRA 的核心假設：微調時權重的\textbf{改變量}是低秩的
+  \item 推導 LoRA 的參數量、為什麼 $B$ 初始化為 0、為什麼一開始只有 $B$ 在學、縮放係數 $\alpha/r$ 的用意
+  \item 理解 LoRA 為什麼可以合併回原權重、推理時零額外成本
+  \item 逐行對照 \code{model\_lora.py} 與 \code{train\_lora.py}
+\end{goals}
+
+\textbf{先修}：第 3 課（\code{nn.Linear}、AdamW）、第 10 課（訓練記憶體：每個參數 16 bytes）、第 11 課（SFT、災難性遺忘）。數學上需要矩陣乘法與「線性獨立」的概念。
+
+\section{問題：全參數微調太貴}
+
+第 11 課的 SFT 更新了\textbf{所有}參數（全參數微調）。如果你想讓模型學一個新領域（醫療問答、自己的身分設定……），每次都全參數微調，有三個問題：
+\begin{enumerate}
+  \item \textbf{記憶體}：用 AdamW 訓練，每個參數約要 16 bytes（第 10 課 6.1 節）。7B 的模型就是 112 GB，一般的顯示卡放不下。
+  \item \textbf{儲存}：每個任務都存一份完整的模型。10 個任務就是 10 份 7B 模型。
+  \item \textbf{遺忘}：所有參數都在動，容易把原本的能力洗掉（第 11 課的災難性遺忘）。
+\end{enumerate}
+\textbf{想法}：凍結原本的模型，只訓練一小撮新加的參數。這類方法統稱\textbf{參數高效微調}（Parameter-Efficient Fine-Tuning，PEFT）。
+
+\begin{histbox}[PEFT 家族]
+\begin{itemize}
+  \item \textbf{Adapter}（Houlsby 等, 2019）：在每一層中間插入一個小小的「瓶頸」網路（先降維再升維），只訓練它。在 BERT 上只訓練約 3.6\% 的參數，效果跟全參數微調差不到 0.4\%。缺點：多了幾層要算，推理變慢。
+  \item \textbf{Prefix tuning}（Li \& Liang, 2021）：不改模型，在\textbf{每一層}的 key、value 前面接一段可學習的向量，只訓練這段向量。\textbf{Prompt tuning}（Lester 等, 2021）更簡化，只在輸入的 embedding 前面接（跟第 4 課的 embedding 同一種東西，只是不對應任何真實的字，像一段「軟性的提示」）。參數極少，但會占掉一部分上下文長度，效果對模型大小較敏感。
+  \item \textbf{BitFit}（Ben Zaken 等, 2021）：只訓練所有的偏移項（bias）。MiniMind 的線性層都沒有 bias（第 3 課），所以不適用。
+  \item \textbf{LoRA}（Hu 等, 2021，Microsoft）：本課主角。訓練完可以合併回原權重，推理零額外成本，成為最普及的方法。
+  \item \textbf{QLoRA}（Dettmers 等, 2023）：把凍結的原模型壓成 4 位元存放（每個數只用 4 個 bit，類似用一個 4 位元的索引去查一張 16 格的表），再在上面做 LoRA，能在單張 48 GB 的 GPU 上微調 650 億參數的模型。
+  \item \textbf{DoRA}（Liu 等, 2024）：把權重矩陣每一欄拆成「長度」和「方向」兩部分，方向用 LoRA 更新、長度另外學。
+\end{itemize}
+\end{histbox}
+
+\section{背景：矩陣的秩}
+
+\subsection{秩是什麼}
+\textbf{一句話}：矩陣的秩（rank）是它「真正獨立的資訊有幾份」。（注意：第 1 課把 tensor 的維度數也叫 rank，那是「階」，跟這裡的「秩」完全不同。）
+
+一個 $m\times n$ 的矩陣，如果某些列可以用其他列加加減減組合出來，那些列就不帶新資訊。\textbf{秩}就是最多能挑出幾個彼此線性獨立的列（等於能挑出幾個線性獨立的欄）。
+
+\textbf{手算}：
+\[
+M=\begin{pmatrix}1&2&0\\0&0&0\\1&2&0\end{pmatrix}
+\]
+第三列等於第一列，第二列是 0，只有一列是「真的」，所以秩是 1。它可以寫成一個欄向量乘一個列向量：
+\[
+M=\begin{pmatrix}1\\0\\1\end{pmatrix}\begin{pmatrix}1&2&0\end{pmatrix}
+\]
+9 個數字，其實只靠 $3+3=6$ 個數字就決定了。
+
+\subsection{低秩分解}
+第 8 課的 MLA 已經用過這招（那裡寫成 $xW^{\text{down}}W^{\text{up}}$，是橫向量的寫法，順序跟這裡相反）。推廣：任何秩不超過 $r$ 的 $m\times n$ 矩陣，都能寫成兩個瘦矩陣相乘：
+\[
+M=BA,\qquad B:\ m\times r,\quad A:\ r\times n
+\]
+需要的數字從 $mn$ 降到 $r(m+n)$。$r$ 遠小於 $m$、$n$ 時，省非常多。
+
+反過來也成立：\textbf{$BA$ 的秩一定不超過 $r$}。因為 $BA$ 的每一欄都是 $B$ 那 $r$ 個欄的線性組合，最多只有 $r$ 個獨立的方向。例如 $r=2$：
+\[
+\underbrace{\begin{pmatrix}1&0\\0&1\\1&1\end{pmatrix}}_{B:\ 3\times2}\underbrace{\begin{pmatrix}1&2&0\\0&1&3\end{pmatrix}}_{A:\ 2\times3}=\begin{pmatrix}1&2&0\\0&1&3\\1&3&3\end{pmatrix}
+\]
+第三列等於前兩列相加，秩是 2。
+
+\begin{icbox}[低秩 ≈ 能量集中在少數幾個分量]
+任何矩陣都能拆成好幾個「秩 1 的外積」相加，每一項有一個權重（叫奇異值，這種拆法叫 SVD）。如果前幾項的權重遠大於其他項，只留前 $r$ 項、丟掉後面的，結果也差不多——這就叫「近似低秩」。一張照片常常就是這樣：只留前幾十項重建，肉眼幾乎看不出差別。JPEG 用 DCT 也是同一個精神：資訊集中在少數係數上，其他可以丟掉。
+\end{icbox}
+
+\section{LoRA 的原理}
+
+\subsection{核心假設：改變量是低秩的}
+\textbf{一句話}：預訓練好的權重 $W$ 不動，微調時只學一個\textbf{改變量} $\Delta W$，並且假設 $\Delta W$ 是低秩的，所以可以寫成 $BA$。
+
+比喻（IC 版）：晶片已經 tape-out，base layer（$W$）完全凍結；要修正行為時只改幾層金屬接線（metal ECO，$\Delta W$）。能改的範圍有限，但很便宜，而且隨時可以換一組 ECO。
+
+為什麼可以這樣假設？Aghajanyan 等人（2020）研究了微調的\textbf{本質維度}（intrinsic dimension）：把要訓練的參數限制在一個隨機選的低維子空間裡（寫成 $\theta=\theta_0+Pz$，$\theta_0$ 是原參數、$P$ 是一個固定的隨機矩陣，只訓練很短的向量 $z$），發現只要很少的維度就能達到接近全參數微調的效果——例如 RoBERTa-large 在某個任務上，只在 200 維的子空間裡訓練，就能達到全參數微調 90\% 的表現。換句話說：\textbf{模型本身已經很能幹，適應一個新任務只需要「小幅、方向單純」的調整}。LoRA 的作者受此啟發，提出一個相關但不同的假設：\textbf{每個矩陣}的改變量 $\Delta W$ 也有很低的「本質秩」。
+
+\subsection{公式}
+原本的線性層是 $h=Wx$（$h$ 是這一層的輸出）。這裡把 $x$ 寫成直的向量，$W$ 的形狀 $d_{\text{out}}\times d_{\text{in}}$ 正好就是 PyTorch \code{weight} 的形狀；PyTorch 實際算的是等價的 $xW^{\mathsf T}$（第 3 課）。LoRA 改成
+\[
+h=Wx+\Delta W x=Wx+\frac{\alpha}{r}\,B\,(Ax),\qquad A:\ r\times d_{\text{in}},\quad B:\ d_{\text{out}}\times r
+\]
+\begin{itemize}
+  \item $W$ \textbf{凍結}，不更新。
+  \item 只訓練 $A$ 和 $B$。
+  \item $r$ 是秩的上限（$BA$ 的秩最多是 $r$），通常 4–64；$\alpha/r$ 是縮放係數（3.5 節）。
+\end{itemize}
+計算時不需要真的算出 $BA$：先算 $Ax$（降到 $r$ 維），再乘 $B$（升回 $d_{\text{out}}$ 維），跟原路徑的結果相加。
+
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,b/.style={draw,rounded corners=2pt,minimum height=7mm,align=center}]
+  \node[b] (x) at (0,0) {$x$（768 維）};
+  \node[b,fill=gray!15,minimum width=2.6cm] (w) at (3.6,1) {$W$（凍結）\\$768\times768$};
+  \node[b,fill=accent!20] (a) at (3,-0.9) {$A$\\$16\times768$};
+  \node[b,fill=accent!20] (bb) at (5,-0.9) {$B$\\$768\times16$};
+  \node[circle,draw,inner sep=1pt] (p) at (7,0) {$+$};
+  \node[b] (h) at (8.6,0) {$h$};
+  \draw[-{Stealth}] (x.east) -- (w.west);
+  \draw[-{Stealth}] (x.east) -- (a.west);
+  \draw[-{Stealth}] (a) -- node[above,font=\footnotesize]{16 維} (bb);
+  \draw[-{Stealth}] (w.east) -- (p);
+  \draw[-{Stealth}] (bb.east) -- node[below,font=\footnotesize,pos=0.4]{$\times\frac{\alpha}{r}$} (p);
+  \draw[-{Stealth}] (p) -- (h);
+\end{tikzpicture}
+\end{center}
+
+\subsection{參數量}
+\textbf{手算}（MiniMind 的 \code{q\_proj}，$768\times768$，$r=16$）：
+\begin{itemize}
+  \item 原矩陣：$768\times768=589{,}824$ 個參數。
+  \item LoRA：$A$ 是 $16\times768$，$B$ 是 $768\times16$，共 $16\times(768+768)=24{,}576$ 個，約原矩陣的 4.2\%。
+\end{itemize}
+MiniMind 對 16 個這樣的矩陣加 LoRA（第 4 節），共 $16\times24{,}576=393{,}216$ 個可訓練參數，約占全部的 0.61\%。
+
+LoRA 論文在 GPT-3 175B 上的結果：可訓練參數少了約一萬倍，訓練時的 GPU 記憶體少了約 3 倍，每個任務的存檔從 350 GB 變成約 35 MB；效果跟全參數微調相當，甚至更好。
+
+\subsection{初始化：$B=0$}
+\textbf{一句話}：$A$ 隨機、$B$ 全 0，讓訓練開始時 $\Delta W=BA=0$，模型跟原本一模一樣。
+
+這很重要：我們是在一個已經很好的模型上\textbf{微調}，第一步不該隨機地改變它的行為。
+
+\begin{derivbox}[為什麼一開始只有 $B$ 在學，而且不會卡住]
+\textbf{先學一個工具：線性層權重的梯度。}$h=Wx$，第 $i$ 個輸出 $h_i=\sum_jW_{ij}x_j$，所以 $\partial h_i/\partial W_{ij}=x_j$。設 loss 對 $h$ 的梯度是 $g$，則 $\partial\mathcal{L}/\partial W_{ij}=g_ix_j$，整個矩陣寫成外積 $g\,x^{\mathsf T}$。而 loss 對輸入 $x$ 的梯度是 $W^{\mathsf T}g$。
+
+設 $u=Ax$（$r$ 維），$h=Wx+sBu$（$s=\alpha/r$），loss 對 $h$ 的梯度是 $g$（$d_{\text{out}}$ 維）。由鏈鎖律：
+\[
+\frac{\partial\mathcal{L}}{\partial B}=s\,g\,u^{\mathsf T},\qquad
+\frac{\partial\mathcal{L}}{\partial A}=s\,(B^{\mathsf T}g)\,x^{\mathsf T}
+\]
+一開始 $B=0$：
+\begin{itemize}
+  \item $\partial\mathcal{L}/\partial A=s\,(0\cdot g)\,x^{\mathsf T}=0$——$A$ 第一步不動。
+  \item $\partial\mathcal{L}/\partial B=s\,g\,(Ax)^{\mathsf T}\ne0$——因為 $A$ 是隨機的，$Ax$ 不是 0，$B$ 有梯度。
+\end{itemize}
+第一步之後 $B$ 不再是 0，$A$ 也開始收到梯度，兩者一起學。
+
+\textbf{手算}（$d=2$、$r=1$、$s=1$）：$A=(1,\ 2)$、$B=(0,\ 0)^{\mathsf T}$、$x=(1,\ 1)^{\mathsf T}$、$g=(1,\ -1)^{\mathsf T}$。$u=Ax=3$；$B$ 的梯度 $g\,u=(3,\ -3)^{\mathsf T}$；$A$ 的梯度 $(B^{\mathsf T}g)\,x^{\mathsf T}=0$。
+
+\textbf{如果 $A$、$B$ 都初始化為 0}：兩個梯度都是 0，永遠學不動。\textbf{如果兩個都隨機}：$\Delta W\ne0$，一開始就隨機改壞了模型。所以「一個隨機、一個為 0」是剛好的選擇。（哪一個設 0 也有講究，見習題 3；Hayou 等人（2024）的分析發現 $B=0$ 的做法能用較大的學習率、平均效果較好，常見的函式庫都採用它。）
+\end{derivbox}
+
+\subsection{縮放係數 $\alpha/r$}
+$\Delta W=\frac{\alpha}{r}BA$。$BA=\sum_{k=1}^{r}b_ka_k^{\mathsf T}$ 是 $r$ 個秩 1 項的和，$r$ 改變，$\Delta W$ 的大小也會跟著變。乘一個係數，是為了換 $r$ 時不用重新調學習率。LoRA 論文的理由是：用 Adam 訓練時，調 $\alpha$ 大致等於調學習率；所以他們把 $\alpha$ 固定成第一次試的 $r$，之後換 $r$ 就不再調。
+
+除以 $r$ 還是 $\sqrt r$？如果 $r$ 個項大致是獨立的隨機量，加總的大小約隨 $\sqrt r$ 成長（就像擲 $r$ 次硬幣，偏離平均約 $\sqrt r$）。rsLoRA（Kalajdzievski, 2023）因此指出：除以 $r$ 在 $r$ 很大時會讓更新量太小、學得變慢，主張改成除以 $\sqrt r$。
+
+注意 MiniMind 預設 $\alpha=r$，縮放係數永遠是 1——等於\textbf{沒有}做這個正規化：換 \code{--lora\_rank} 時，可能要自己重調學習率。若要照論文做法，應把 \code{--lora\_alpha} 固定成一個常數。
+
+\subsection{合併：推理零成本}
+訓練完，$\Delta W=\frac{\alpha}{r}BA$ 是一個跟 $W$ 一樣大的矩陣，直接加回去：
+\[
+W'=W+\frac{\alpha}{r}BA,\qquad h=W'x
+\]
+\textbf{手算}：$W=\begin{pmatrix}1&0\\0&1\end{pmatrix}$、$B=\begin{pmatrix}1\\0\end{pmatrix}$、$A=(0,\ 2)$、$x=(1,\ 1)^{\mathsf T}$、縮放 1。分開算：$Wx=(1,1)^{\mathsf T}$，$Ax=2$，$B\cdot2=(2,0)^{\mathsf T}$，相加 $(3,1)^{\mathsf T}$。合併：$W+BA=\begin{pmatrix}1&2\\0&1\end{pmatrix}$，乘 $x$ 也是 $(3,1)^{\mathsf T}$。
+
+合併後的模型跟原本的結構一模一樣，推理\textbf{沒有任何額外運算}——這是 LoRA 勝過 adapter 的地方。也可以不合併：同一個基礎模型，載入不同的 LoRA 小檔案（每個只有幾 MB），就切換成不同的專長。
+
+\subsection{LoRA 要加在哪裡}
+LoRA 論文在 GPT-3 上比較了加在 attention 的不同矩陣：同樣的參數預算下，只加在單一矩陣（例如只加 $W_Q$）明顯較差；把預算分散到 $W_Q$、$W_V$，或四個矩陣都加，效果最好，而且 $r$ 小到 1–8 就夠了。後來 QLoRA 等研究發現，加在\textbf{所有}線性層（包括 FFN）通常更好。實務上兩種做法都很常見。
+
+\subsection{LoRA 的極限}
+Biderman 等人（2024）的研究〈LoRA Learns Less and Forgets Less〉比較了 LoRA 與全參數微調：在程式、數學這類需要大量新知識的領域，LoRA 學到的比全參數微調少；但它也比較少忘記原本的能力。這跟低秩假設一致：改變量受限，學得少、也改得少。適合「調整行為、加一點專長」，不適合「灌入大量新知識」。
+
+\section{對照 MiniMind 程式碼}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 程式碼怎麼做 \\
+\midrule
+$A$、$B$ 與縮放 $\alpha/r$ & \code{model\_lora.py} 6–13 & 兩個無偏移的 \code{nn.Linear} \\
+初始化：$A$ 隨機、$B=0$ & \code{model\_lora.py} 14–17 & \\
+$\frac{\alpha}{r}B(Ax)$ & \code{model\_lora.py} 19–20 & \\
+加在哪些層、$h=Wx+\Delta Wx$ & \code{model\_lora.py} 23–34 & 只加在「輸入維度 = 輸出維度」的線性層 \\
+凍結原模型、只訓練 LoRA & \code{train\_lora.py} 125–141 & \code{requires\_grad} \\
+optimizer 只管 LoRA 參數 & \code{train\_lora.py} 147 & \\
+只存 LoRA 的權重 & \code{model\_lora.py} 47–56 & \\
+載入 LoRA & \code{model\_lora.py} 37–44；\code{eval\_llm.py} 25–27 & \\
+合併 $W'=W+\frac{\alpha}{r}BA$ & \code{model\_lora.py} 59–70 & \\
+超參數 & \code{train\_lora.py} 72–91 & $r=16$、學習率 $10^{-4}$、10 個 epoch \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{LoRA 模組（\code{model\_lora.py} 第 6–20 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=6]{python}
+class LoRA(nn.Module):
+    def __init__(self, in_features, out_features, rank, lora_alpha=None):
+        super().__init__()
+        self.rank = rank  # LoRA的秩（rank），控制低秩矩阵的大小
+        scaling = (rank if lora_alpha is None else lora_alpha) / rank
+        self.register_buffer("scaling", torch.tensor(scaling, dtype=torch.float32))
+        self.A = nn.Linear(in_features, rank, bias=False)  # 低秩矩阵A
+        self.B = nn.Linear(rank, out_features, bias=False)  # 低秩矩阵B
+        # 矩阵A高斯初始化
+        self.A.weight.data.normal_(mean=0.0, std=0.02)
+        # 矩阵B全0初始化
+        self.B.weight.data.zero_()
+
+    def forward(self, x):
+        return self.B(self.A(x)) * self.scaling
+\end{minted}
+\begin{itemize}
+  \item 第 10 行：縮放係數 $\alpha/r$；沒給 \code{lora\_alpha} 時 $\alpha=r$，係數為 1。第 11 行存成 buffer（第 3 課：跟著模型搬到 GPU，但不是參數、不訓練）。這裡用預設的 \code{persistent=True}，所以會存進 state\_dict（第 3 課的 RoPE 表設成 \code{persistent=False} 才不存）。
+  \item 第 12–13 行：$A$ 是 \code{Linear(in, r)}，權重形狀 \code{(r, in)}，正好是公式裡的 $r\times d_{\text{in}}$；$B$ 是 \code{Linear(r, out)}，權重 \code{(out, r)}，就是 $d_{\text{out}}\times r$。
+  \item 第 15、17 行：$A$ 用標準差 0.02 的常態分布、$B$ 全 0——3.4 節的初始化。
+  \item 第 20 行：先 \code{self.A(x)}（降維）、再 \code{self.B(...)}（升維），乘上縮放——公式裡的 $\frac{\alpha}{r}B(Ax)$，從頭到尾沒有算出 $BA$ 這個大矩陣。
+\end{itemize}
+
+\subsection{把 LoRA 接到模型上（第 23–34 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=23]{python}
+def apply_lora(model, rank=16, lora_alpha=None):
+    for name, module in model.named_modules():
+        if isinstance(module, nn.Linear) and module.in_features == module.out_features:
+            lora = LoRA(module.in_features, module.out_features, rank=rank, lora_alpha=lora_alpha).to(model.device)
+            setattr(module, "lora", lora)
+            original_forward = module.forward
+
+            # 显式绑定
+            def forward_with_lora(x, layer1=original_forward, layer2=lora):
+                return layer1(x) + layer2(x)
+
+            module.forward = forward_with_lora
+\end{minted}
+\begin{itemize}
+  \item 第 25 行：只挑「輸入維度 = 輸出維度」的 \code{nn.Linear}。在 MiniMind 裡，符合的只有每層的 \code{q\_proj}（$768\to768$）與 \code{o\_proj}（$768\to768$）：\code{k\_proj}、\code{v\_proj} 是 $768\to384$（GQA，第 8 課），FFN 是 $768\leftrightarrow2432$，\code{lm\_head} 是 $768\to6400$。8 層 × 2 = 16 個模組，就是 3.3 節的 393,216 個參數。這是 MiniMind 為了簡單而做的選擇，跟論文的「$W_Q$ 和 $W_V$」或 QLoRA 的「全部線性層」都不同（3.7 節）。
+  \item 第 27 行：把 LoRA 模組掛成原線性層的子模組，名字叫 \code{lora}——所以參數名稱會包含 \code{lora}，後面靠這個字串挑出 LoRA 的參數。
+  \item 第 28–34 行：把原本的 \code{forward} 換掉（\code{module(x)} 會呼叫 \code{module.forward}，在物件上設定的屬性會蓋過類別裡定義的方法），變成「原輸出 + LoRA 輸出」，也就是 $h=Wx+\frac{\alpha}{r}B(Ax)$。第 31 行用預設參數 \code{layer1=original\_forward, layer2=lora} 把\textbf{當下}的物件綁進函式；如果直接在函式裡引用迴圈變數，所有層最後都會指向迴圈的最後一個值（Python 閉包的常見陷阱：例如 \code{fs = [lambda: i for i in range(3)]}，三個函式最後都回傳 2）。
+\end{itemize}
+
+\subsection{凍結與 optimizer（\code{train\_lora.py} 第 125–147 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=125]{python}
+    apply_lora(model, rank=args.lora_rank, lora_alpha=args.lora_alpha)
+\end{minted}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=135]{python}
+    lora_params = []
+    for name, param in model.named_parameters():
+        if 'lora' in name:
+            param.requires_grad = True
+            lora_params.append(param)
+        else:
+            param.requires_grad = False
+\end{minted}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=147]{python}
+    optimizer = optim.AdamW(lora_params, lr=args.learning_rate)
+\end{minted}
+\begin{itemize}
+  \item 第 125 行先 \code{apply\_lora}；第 135–141 行：名字有 \code{lora} 的參數才需要梯度，其他全部凍結（\code{requires\_grad=False}，第 2 課）。
+  \item 第 147 行：AdamW 只管 \code{lora\_params}。所以 optimizer 的 $m$、$v$（AdamW 的兩個移動平均，第 3、10 課）只為 39 萬個參數準備，不是 6400 萬個——這是省記憶體的主要來源：凍結的參數不需要梯度、也不需要 optimizer 狀態，每個只占 4 bytes（float32），而不是 16 bytes。
+  \item 第 43 行：梯度裁剪也只對 \code{lora\_params} 做。
+\end{itemize}
+\textbf{手算記憶體}：全參數微調 $6.4\times10^7\times16\approx1$ GB；LoRA 是凍結的 $6.4\times10^7\times4\approx256$ MB，加上 LoRA 的 $3.9\times10^5\times16\approx6$ MB。注意 activation 只會少一點，不會像 optimizer 狀態那樣大幅減少：backward 仍然要穿過凍結的層，才能把梯度傳到前面幾層的 LoRA。
+
+\subsection{存檔、載入、合併（第 37–70 行）}
+\begin{itemize}
+  \item \code{save\_lora}（第 47–56 行）：只存每個 LoRA 模組自己的 state\_dict：$A$、$B$ 轉 16 位元，再加上縮放係數（buffer）。39 萬個參數 × 2 bytes ≈ 0.8 MB，而完整模型（16 位元存檔）約 128 MB。因為縮放係數也存進去了，推理時不用再指定 $\alpha$。
+  \item \code{load\_lora}（第 37–44 行）：只負責把存檔的值填進\textbf{已經存在}的 LoRA 模組；呼叫之前要自己先 \code{apply\_lora}（\code{eval\_llm.py} 第 26–27 行就是這樣），所以推理時的 \code{--lora\_rank} 要跟訓練時一致。\code{merge\_lora} 也一樣：模型沒先套上 LoRA 的話，它不會報錯，只會默默存出原本的權重。
+  \item \code{merge\_lora}（第 59–70 行）的第 67 行：
+  \begin{minted}{python}
+delta = (module.lora.B.weight.data.float() @ module.lora.A.weight.data.float()) * module.lora.scaling.float()
+  \end{minted}
+  \code{B.weight}（\code{(out, r)}）乘 \code{A.weight}（\code{(r, in)}）得到 \code{(out, in)}——正好跟 \code{nn.Linear} 的 \code{weight} 同形狀，就是 $\frac{\alpha}{r}BA$。第 68 行加回原權重：$W'=W+\Delta W$（3.6 節）。存下來的模型不含任何 LoRA 結構，可以當普通模型載入。
+\end{itemize}
+
+\subsection{超參數（\code{train\_lora.py} 第 72–91 行）}
+$r=16$、\code{lora\_alpha} 預設等於 $r$（縮放 1）、學習率 $10^{-4}$（SFT 的 10 倍：要學的參數少，而且是從 0 開始長出 $\Delta W$；原權重本身不會被改寫，拿掉 LoRA 就能還原。但掛著 LoRA 時，模型仍可能忘掉原本的能力，只是程度較輕——3.8 節、lab 第 3 題）、10 個 epoch、從 \code{full\_sft} 權重開始，預設資料是醫療問答 \code{lora\_medical.jsonl}（也提供身分設定 \code{lora\_identity}）。資料集就是第 11 課的 \code{SFTDataset}，loss 也一樣——LoRA 只改「哪些參數可以動」，不改訓練目標。
+
+\section{實作}
+\code{lab.ipynb} 共 5 題：
+\begin{enumerate}
+  \item 套用 LoRA：列出被掛上 LoRA 的模組、數 LoRA 參數，並確認套用前後輸出完全相同（3.3、3.4 節、4.2 節）。
+  \item 初始化：用一個小的 \code{LoRA(32, 32, rank=4)} 驗證「$A$ 隨機、$B$ 為 0」時輸出為 0、只有 $B$ 有梯度；再把 $A$ 也設成 0，看兩者的梯度（3.4 節推導框）。
+  \item 迷你 LoRA 微調：在一個小的基底模型上用 LoRA 教新的身分，比較「只給新資料」和「新資料加上舊的常識題」兩種版本，並驗證基底權重完全沒變（3.8 節、4.3 節）。
+  \item 存檔與合併：比較 LoRA 檔案與完整模型的大小；合併後載入一個沒有 LoRA 的模型，輸出要幾乎相同（只差 16 位元存檔的捨入誤差）（3.6 節、4.4 節）。
+  \item 檢查 $\Delta W=\frac{\alpha}{r}BA$ 的秩不超過 $r$，對照原矩陣的秩（第 2 節）。
+\end{enumerate}
+
+\section{習題}
+\begin{enumerate}
+  \item 一個 $4096\times4096$ 的矩陣加 $r=8$ 的 LoRA，可訓練參數是多少？占原矩陣的幾 \%？
+  \item 手算 $\begin{pmatrix}2\\1\end{pmatrix}\begin{pmatrix}1&3\end{pmatrix}$，並說明它的秩為什麼是 1。
+  \item 如果把 $B$ 隨機初始化、$A$ 初始化為 0，第一步誰有梯度？模型一開始會不會被改變？（用 3.4 節推導框的公式。）
+  \item $BA$ 的秩最大是多少？為什麼 LoRA 學不出「秩很高」的改變量？
+  \item 為什麼合併之後推理沒有額外成本？adapter 為什麼做不到？
+  \item 如果 MiniMind 的 LoRA 想加在所有 attention 與 FFN 的線性層（包括 \code{k\_proj}、\code{v\_proj}、FFN，不含 \code{lm\_head}），參數量會是多少（$r=16$）？第 25 行要怎麼改？（小心：如果直接拿掉維度條件，迴圈會走進剛掛上去的 \code{lora.A}、\code{lora.B}——它們也是 \code{nn.Linear}——無止境地再掛 LoRA。要排除名字含 \code{lora} 的模組，或先把目標收集成一個 list 再修改。）
+  \item LoRA 微調時，為什麼 activation 的記憶體只少了一點，不像 optimizer 狀態那樣大幅減少？
+  \item 用 Biderman 等人的結論說明：想讓模型學會一門全新的程式語言，LoRA 還是全參數微調比較合適？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Hu et al., \emph{LoRA: Low-Rank Adaptation of Large Language Models}, 2021.
+  \item Aghajanyan, Zettlemoyer, Gupta, \emph{Intrinsic Dimensionality Explains the Effectiveness of Language Model Fine-Tuning}, 2020.
+  \item Houlsby et al., \emph{Parameter-Efficient Transfer Learning for NLP}（adapter）, 2019.
+  \item Li \& Liang, \emph{Prefix-Tuning}, 2021；Lester et al., \emph{The Power of Scale for Parameter-Efficient Prompt Tuning}, 2021.
+  \item Dettmers et al., \emph{QLoRA: Efficient Finetuning of Quantized LLMs}, 2023.
+  \item Liu et al., \emph{DoRA: Weight-Decomposed Low-Rank Adaptation}, 2024.
+  \item Biderman et al., \emph{LoRA Learns Less and Forgets Less}, 2024.
+\end{itemize}
+
+\end{document}

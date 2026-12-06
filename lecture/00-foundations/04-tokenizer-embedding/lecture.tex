@@ -1,0 +1,316 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+
+\begin{document}
+\makelecturetitle{4}{Tokenizer 與 Embedding}{文字怎麼變成數字，模型又在學什麼}{4 小時}
+
+\begin{goals}
+  \item 說得出字元級、詞級、子詞（BPE）三種切法的取捨，並能手算一次 BPE
+  \item 會用 MiniMind 的 tokenizer，看懂它的特殊 token 和對話模板
+  \item 理解 \code{nn.Embedding} 就是查表，以及它跟 one-hot 乘矩陣的關係
+  \item 理解「預測下一個 token」這個訓練目標，看懂 MiniMind 第 256–257 行的錯位與 \code{-100}
+  \item 會推導「隨機模型的 loss $\approx \ln 6400 \approx 8.76$」，並寫出一個會生成文字的 bigram 模型
+\end{goals}
+
+\textbf{搭配教材}：Karpathy〈Let's build GPT〉影片的前 40 分鐘（資料、tokenize、bigram 模型）。\\
+\small\url{https://www.youtube.com/watch?v=kCc8FmEb1nY}\normalsize\\
+想深入 tokenizer 可以再看 Karpathy 的〈Let's build the GPT Tokenizer〉。
+
+\section{問題：神經網路只吃數字}
+
+前三課的模型輸入都是浮點數 tensor。但 LLM 的輸入是「今天天氣很好」這樣的文字，所以第一步一定是：\textbf{把文字切成一段一段，每一段換成一個整數編號}。負責這件事的元件叫 \textbf{tokenizer}，切出來的每一段叫一個 \textbf{token}，所有可能的 token 組成\textbf{詞表}（vocabulary）。
+
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,box/.style={draw,rounded corners=2pt,minimum height=7mm,inner sep=4pt}]
+  \node[box,fill=gray!10] (t) {你好，世界};
+  \node[box,fill=accent!10,right=1.2cm of t] (s) {\code{['你好', '，', '世界']}};
+  \node[box,fill=accent!20,right=1.2cm of s] (i) {\code{[1968, 294, 1950]}};
+  \draw[-{Stealth},thick] (t) -- node[above]{切} (s);
+  \draw[-{Stealth},thick] (s) -- node[above]{查詞表} (i);
+\end{tikzpicture}
+\end{center}
+上面是 MiniMind 的 tokenizer 實際的輸出。這串整數才是模型真正看到的東西。
+\begin{minted}{python}
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained("model")   # MiniMind repo 裡的 model/ 資料夾
+ids = tok("你好，世界").input_ids                # [1968, 294, 1950]
+print(tok.decode(ids))                          # 你好，世界
+\end{minted}
+
+\section{三種切法}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{l l l X}
+\toprule
+切法 & 詞表大小 & 序列長度 & 問題 \\
+\midrule
+字元級 & 小（中文約幾千） & 長 & 序列長 $\Rightarrow$ 運算量大；每個 token 帶的資訊少 \\
+詞級 & 巨大（數十萬） & 短 & 詞表太大；沒見過的詞（新名詞、錯字）無法表示 \\
+\textbf{子詞（BPE）} & 可自訂（MiniMind：6400） & 中等 & 常見的詞是一個 token，罕見的詞拆成幾塊 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+現代 LLM 幾乎都用子詞，最常見的演算法是 \textbf{BPE}（Byte Pair Encoding）。
+\begin{histbox}[子詞切分的歷史]
+BPE 原本是 Gage 在 1994 年提出的\textbf{資料壓縮}演算法：反覆把最常出現的相鄰兩個位元組換成一個新符號。Sennrich、Haddow、Birch（2016）把它拿來切分機器翻譯的詞，解決「沒見過的詞」的問題。GPT-2（2019）改成在\textbf{位元組}上做 BPE（byte-level，見 2.2 節）。另一條路線是 Unigram 語言模型切分（Kudo, 2018），從一個大詞表開始，逐步刪掉最不重要的 token；Google 的 SentencePiece 工具（Kudo \& Richardson, 2018）同時支援 BPE 與 Unigram。
+\end{histbox}
+
+
+\subsection{BPE：反覆合併最常一起出現的一對}
+演算法非常簡單：
+\begin{enumerate}
+  \item 一開始，每個字元（或位元組）都是一個 token。
+  \item 統計所有\textbf{相鄰的 token 對}出現的次數（可以重疊著數，例如 \code{aaa} 算 2 次 \code{aa}）。
+  \item 把出現最多次的那一對\textbf{合併}成一個新 token，加進詞表；替換時由左到右、不重疊。
+  \item 重複 2–3，直到詞表達到目標大小。
+\end{enumerate}
+
+手算一次。字串 \code{aaabdaaabac}：
+\begin{center}
+\begin{tabular}{l l l}
+\toprule
+步驟 & 序列 & 說明 \\
+\midrule
+開始 & \code{a a a b d a a a b a c} & 11 個 token \\
+合併 \code{aa}$\rightarrow$\code{Z} & \code{Z a b d Z a b a c} & \code{aa} 最多（重疊計算 4 次） \\
+合併 \code{ab}$\rightarrow$\code{Y} & \code{Z Y d Z Y a c} & \code{ab} 和 \code{Za} 都出現 2 次，平手任選一個 \\
+合併 \code{ZY}$\rightarrow$\code{X} & \code{X d X a c} & \code{ZY} 出現 2 次 \\
+\bottomrule
+\end{tabular}
+\end{center}
+11 個 token 壓成 5 個，詞表多了 \code{Z, Y, X} 三個成員。訓練 tokenizer 就是在大量文字上跑這個流程，記下每一次合併的規則；之後切新的文字時，按同樣的順序套用這些規則。
+
+\begin{icbox}[BPE ≈ 為常用模式分配短碼]
+這跟 Huffman 編碼、或指令集設計的思路一樣：越常出現的東西，用越少的符號表示。RISC-V 的 C 擴充把最常用的指令壓成 16 bit，也是這個道理。事實上 BPE 最早就是一種資料壓縮演算法。要注意的是：BPE \textbf{只看出現頻率、不懂語意}。常見的詞自然會變成一個 token，但切出來的 token 不保證是有意義的單位——下面就會看到它把一個中文字切成兩半。
+\end{icbox}
+
+\subsection{Byte-level：永遠不會遇到「沒見過的字」}
+如果第 1 步的起點是 \textbf{256 個位元組}而不是字元，那任何文字（任何語言、emoji、亂碼）都能表示：最差的情況就是拆回一個一個位元組。MiniMind 用的就是 byte-level BPE（\code{trainer/train\_tokenizer.py} 第 47 行 \code{pre\_tokenizers.ByteLevel}）。
+
+UTF-8 編碼裡，一個常用的中文字佔 \textbf{3 個位元組}（極少數罕用字佔 4 個）。所以一個不在詞表裡的中文字，通常會被拆成 2–3 個 token（取決於它的位元組有沒有被部分合併）。而且 byte-level BPE 的合併\textbf{不管字的邊界}：一個字的最後一個位元組，可能會跟下一個字的第一個位元組合併成同一個 token。
+
+\begin{mmbox}[繁體中文在 MiniMind 裡比較「貴」]
+{\small
+\begin{tabularx}{\linewidth}{l X c}
+\toprule
+文字 & 切法 & token 數 \\
+\midrule
+\code{你好，世界} & \code{你好} / \code{，} / \code{世界} & 3 \\
+\code{台积电的晶片} & \code{台} / \code{积} / \code{电} / \code{的}+晶的前段 / 晶的後段 / \code{片} & 6 \\
+\code{台積電的晶片} & \code{台} / 積（2 個位元組 token）/ 電（2 個）/ \code{的}+晶的前段 / 晶的後段 / \code{片} & 8 \\
+\bottomrule
+\end{tabularx}}
+MiniMind 的 tokenizer 是用以簡體為主的語料訓練的，「积」「电」是常見字所以有自己的 token，但繁體的「積」「電」很少見，只能拆成位元組。後果是：同樣的意思，繁體要更多 token，序列更長，模型也較少在訓練資料裡看到它們。表中「晶」被拆成兩半，正是上面說的「合併不管字的邊界」。至於一個 token 平均對應幾個中文字，作者在 \code{train\_pretrain.py} 第 91 行的註解寫的是 1.5–1.7 字，實際會隨文字內容變動（lab 第 3 題可以自己量）。
+\end{mmbox}
+
+\subsection{特殊 token}
+詞表裡有幾個不代表文字、而是代表「結構」的 token：
+\begin{center}
+\begin{tabular}{l c l}
+\toprule
+token & 編號 & 用途 \\
+\midrule
+\code{<|endoftext|>} & 0 & padding（補齊長度用） \\
+\code{<|im\_start|>} & 1 & 一段話的開始（bos） \\
+\code{<|im\_end|>} & 2 & 一段話的結束（eos），生成時看到它就停 \\
+\bottomrule
+\end{tabular}
+\end{center}
+對話模型會用它們把對話包成固定格式（chat template）。MiniMind 把一句「你好」包成：
+\begin{minted}{text}
+<|im_start|>user
+你好<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+\end{minted}
+模型只要從最後面開始接話就好。中間那組空的 \code{<think>} 標籤跟「思考模式」有關。這些是第 3 章 SFT（監督式微調：拿對話資料再訓練，讓模型學會一問一答，第 11 課）的內容，現在先認得就好。
+
+\section{Embedding：把編號變成向量}
+
+拿到 token 編號 \code{[1968, 294, 1950]} 之後，還不能直接餵給 \code{nn.Linear}——編號只是名字，1968 並不比 294「大」。第一步要把每個編號換成一個\textbf{向量}。
+
+\subsection{One-hot 乘矩陣 = 查表}
+最直接的做法是 one-hot：編號 $i$ 變成一個長度 6400、只有第 $i$ 個位置是 1 的向量 $e_i$。乘上一個 $(6400, 768)$ 的矩陣 $W$：
+\[
+e_i^{\mathsf T}\,W = W \text{ 的第 } i \text{ 列}
+\]
+乘一個 one-hot 向量，結果就是\textbf{把矩陣的第 $i$ 列拿出來}。既然如此，就不用真的去乘（6400 個數裡 6399 個是 0，太浪費），直接用編號當索引取那一列就好。這就是 \code{nn.Embedding}：
+
+\begin{minted}{python}
+emb = nn.Embedding(num_embeddings=6400, embedding_dim=768)   # 內含 weight: (6400, 768)
+ids = torch.tensor([[1968, 294, 1950]])                       # (B=1, T=3)
+x = emb(ids)                                                  # (1, 3, 768)
+# 等同於 emb.weight[ids]
+\end{minted}
+
+\begin{icbox}[Embedding = 用 token 編號當位址的 ROM]
+\code{nn.Embedding(6400, 768)} 就是一顆 6400 個 entry、每個 entry 寬 768 個數的查找表。token 編號是位址，讀出來的就是那個 token 的向量。差別在這顆 ROM 的內容是\textbf{訓練出來的}：剛開始是亂數，訓練完後，用法相近的 token 往往會有相近的向量。
+\end{icbox}
+
+這就是 MiniMind 的第一層（第 206 行 \code{self.embed\_tokens}、第 219 行使用它）。這一步之後，shape 從 \code{(B, T)} 變成第 1 課的 \code{(B, T, C)}，接下來的 8 層 Transformer block 就都在這個 shape 上運算。
+
+
+\subsection{向量的意義}
+訓練完之後，embedding 表裡的向量不是亂數了：\textbf{用法相近的字，向量也相近}。「相近」用第 1 課的內積（或除以長度後的 $\cos\theta$，叫餘弦相似度）衡量。Mikolov 等人（2013）的 word2vec 讓這件事廣為人知：他們訓練出的詞向量裡，$\text{king}-\text{man}+\text{woman}$ 最接近的向量（排除 king、man、woman 本身）是 $\text{queen}$——「性別」這個概念變成了向量空間裡的一個方向。LLM 的 embedding 不完全是這樣乾淨的結構，但道理相同：模型把它需要區分的特徵，編碼在向量的不同方向上。
+\section{語言模型的目標：預測下一個 token}
+
+LLM 預訓練的目標只有一個：\textbf{給定前面的 token，預測下一個是什麼}（之後的 SFT 用的也是同一個目標，只是換成對話資料；RLHF 等方法才換成別的目標）。一段文字可以拆出很多題（下圖為示意，實際的切法以 tokenizer 為準）：
+
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,
+  tk/.style={draw,minimum width=1.45cm,minimum height=7mm,fill=accent!10},
+  lb/.style={draw,minimum width=1.45cm,minimum height=7mm,fill=mmfr!15}]
+  \foreach \t [count=\i] in {<|im\_start|>,今天,天氣,很,好} \node[tk] (a\i) at (\i*1.6,0) {\t};
+  \foreach \t [count=\i] in {今天,天氣,很,好,<|im\_end|>} \node[lb] (b\i) at (\i*1.6,-1.5) {\t};
+  \foreach \i in {1,...,5} \draw[-{Stealth},thick] (a\i) -- (b\i);
+  \node[anchor=east] at (0.6,0) {輸入};
+  \node[anchor=east] at (0.6,-1.5) {答案};
+\end{tikzpicture}
+\end{center}
+一句長度 $T$ 的話同時提供 $T-1$ 題練習：看到 \code{<|im\_start|>} 要猜「今天」、看到「\code{<|im\_start|>} 今天」要猜「天氣」……模型在每個位置都輸出一個「下一個字的猜測」，全部一起算 loss。（第 5 課會講模型如何保證「只看前面、不偷看後面」。）
+
+\subsection{logits：對每個字打分數}
+模型最後一層 \code{lm\_head} 是一個 \code{nn.Linear(768, 6400)}（第 246 行），把每個位置的 768 維向量變成 \textbf{6400 個分數}，叫 \textbf{logits}。輸出 shape 是 \code{(B, T, 6400)}：每句話、每個位置，都對詞表裡每個字打一個分數。
+
+\subsection{softmax：分數變機率}
+\[
+p_j = \frac{e^{z_j}}{\sum_{k=1}^{6400} e^{z_k}}
+\]
+取指數讓所有值變正，再除以總和讓它們加起來等於 1。分數越高，機率越大。
+
+\subsection{交叉熵：loss = $-\log(\text{正確答案的機率})$}
+\[
+L = -\log p_{\text{正確答案}}
+\]
+如果模型給正確答案的機率是 1，loss 是 0；機率越小，loss 越大。所有位置的 loss 取平均，就是整個 batch 的 loss。\code{F.cross\_entropy(logits, target)} 一次幫你做完 softmax、取 log、取平均。
+
+
+\begin{derivbox}[為什麼是 $-\log p$：最大概似]
+一段訓練文字 $x_1,\dots,x_T$。模型給「這段文字剛好出現」的機率是每一個「下一個字」的機率相乘（這是\textbf{機率}的鏈鎖法則，跟第 2 課微分的鏈鎖律同名、不同東西；第 5 課會詳談）：$\prod_tp(x_t\mid x_{<t})$。我們希望模型給\textbf{真實出現的資料}越高的機率越好——這叫\textbf{最大概似}（maximum likelihood）。乘很多個小於 1 的數會變得極小，取 log 把乘法變加法；最大化 log 等於最小化它的負數；再除以 $T$ 取平均：
+\[
+\max\prod_tp(x_t\mid x_{<t})\iff\min\ -\frac1T\sum_t\log p(x_t\mid x_{<t})
+\]
+右邊正是「每個位置的 $-\log p_{\text{答案}}$ 取平均」。
+
+\textbf{梯度長什麼樣}：設 logits 是 $z$，$p=\mathrm{softmax}(z)$，正確答案是第 $c$ 個字，用 one-hot $y$（第 $c$ 個是 1）表示。因為 $L=-\log p_c=-z_c+\ln\sum_ke^{z_k}$，對 $z_j$ 微分：
+\[
+\frac{\partial L}{\partial z_j}=-y_j+\frac{e^{z_j}}{\sum_ke^{z_k}}=p_j-y_j
+\]
+「預測的機率減掉答案」。手算：$z=(2,1,0)$，答案是第 0 個。$p=(0.665,0.245,0.090)$，梯度 $=(-0.335,\ 0.245,\ 0.090)$：梯度下降會提高正確答案的分數、降低其他字的分數，降多少跟它們目前的機率成正比。
+\end{derivbox}
+\begin{mmbox}[第 254–257 行：錯開一格與 -100]
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=254]{python}
+        loss = None
+        if labels is not None:
+            x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()
+            loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
+\end{minted}
+\begin{itemize}
+  \item \code{PretrainDataset} 回傳的 \code{labels} 是 \code{input\_ids} 的複本，只把 padding 的位置換成 -100（第 3 課）。第 256 行把它們\textbf{錯開一格}：位置 $t$ 的預測（\code{logits[:, t]}）對上位置 $t+1$ 的 token（\code{labels[:, t+1]}）。正是上圖的對應。
+  \item \code{.view(-1, 6400)} 把 \code{(B, T-1, 6400)} 攤平成 \code{(B·(T-1), 6400)}，所有句子所有位置一起算。
+  \item \code{F.cross\_entropy} 的答案直接給整數編號，等同推導框裡的 one-hot $y$。
+  \item \code{ignore\_index=-100}：答案是 -100 的位置不算 loss。第 1 課看過，padding 的位置被標成了 -100——補上去的空白不該讓模型去學。
+\end{itemize}
+\end{mmbox}
+
+\subsection{為什麼隨機模型的 loss 約是 8.8？}
+剛初始化的模型什麼都不懂，對 6400 個字的分數差不多，softmax 之後每個字的機率都接近 $1/6400$：
+\[
+L = -\log\frac{1}{6400} = \ln 6400 \approx 8.76
+\]
+這就是第 2 課提到的 8.9 的由來（實測略高於 8.76，因為隨機模型的分數不是完全相等）。這個數字很實用：\textbf{訓練一開始的 loss 如果明顯偏離 $\ln(\text{詞表大小})$，就該檢查初始化或 loss 的程式是不是寫錯了。}
+
+loss 的另一種讀法是 $e^{L}$，叫 \textbf{perplexity}（困惑度），意思是「模型平均在幾個字之間猶豫」。隨機模型是 6400；loss 降到 2 的話，$e^2\approx7.4$，代表模型平均只在 7 個左右的候選字之間猶豫。
+
+
+\begin{histbox}[資訊理論：用多少位元描述一段文字]
+Shannon 在 1948 年建立資訊理論：一個機率為 $p$ 的事件，帶有 $-\log_2p$ 位元的資訊；平均資訊量叫\textbf{熵}。1951 年他做了一個實驗：讓人猜英文文章的下一個字母，估計英文每個字母大約只帶 1 位元的資訊（遠少於 27 個符號——26 個字母加空格——均勻分布的 4.75 位元），因為語言高度可預測。語言模型的交叉熵就是同一個量：模型越會猜，描述一段文字需要的位元越少。本講義用自然對數，單位叫 nat；換成位元要除以 $\ln2$：隨機模型的 8.76 nat $=\log_26400\approx12.6$ 位元。
+\end{histbox}
+\subsection{權重共享}
+\code{lm\_head} 的權重是 \code{(6400, 768)}，\code{embed\_tokens} 的權重也是 \code{(6400, 768)}。MiniMind 讓它們\textbf{共用同一份}（第 247 行）：
+\begin{minted}{python}
+if self.config.tie_word_embeddings: self.model.embed_tokens.weight = self.lm_head.weight
+\end{minted}
+直覺是：「把字變成向量」和「從向量判斷是哪個字」本來就是一體兩面。好處是省下 $6400\times768\approx490$ 萬個參數，對 MiniMind 這種小模型來說是總量的 7.7\%。
+
+\section{生成：一次一個 token}
+
+模型訓練好之後，生成文字的流程是：
+\begin{enumerate}
+  \item 把目前的 token 序列丟進模型，取\textbf{最後一個位置}的 logits（第 1 課的 \code{logits[:, -1]}）。
+  \item 從中選出下一個 token：最簡單是選分數最高的（\code{argmax}，叫 greedy）；更常見的是按 softmax 機率\textbf{抽樣}，讓輸出有變化。
+  \item 把選出的 token 接到序列後面，回到第 1 步。看到 \code{<|im\_end|>} 就停。
+\end{enumerate}
+MiniMind 的 \code{generate}（第 262–293 行）就是這個迴圈，外加幾個調整機率分布的旋鈕，例如：\code{temperature}（第 273 行，把 logits 除以它，越小越保守）、\code{top\_k}（只在分數最高的 $k$ 個字裡抽）、\code{top\_p}（只在累積機率達到 $p$ 的最少一群字裡抽）。你在 lab 裡會寫一個最陽春的版本。
+
+\section{Bigram 模型：最簡單的語言模型}
+
+把上面所有概念串起來，最簡單的語言模型是 \textbf{bigram}：只看\emph{前一個} token 來猜下一個。實作只需要一個 \code{nn.Embedding(V, V)}——用前一個 token 的編號查出一列長度 $V$ 的分數，直接當 logits：
+\begin{minted}{python}
+class Bigram(nn.Module):
+    def __init__(self, V):
+        super().__init__()
+        self.table = nn.Embedding(V, V)          # 第 i 列 = 看到 token i 後，對下一個字的分數
+    def forward(self, idx):                      # idx: (B, T)
+        return self.table(idx)                   # logits: (B, T, V)
+\end{minted}
+訓練它就是第 3 課的五步驟，loss 用交叉熵。它能學到「『世』後面常接『界』」，但完全不知道更前面的字——這是它的根本限制，也是第 5 課要用 attention 解決的問題。
+
+\section{小結}
+\begin{itemize}
+  \item Tokenizer 把文字切成 token 並換成編號。BPE 反覆合併最常相鄰的一對；byte-level 保證任何文字都能表示。
+  \item MiniMind 詞表 6400，特殊 token：0 = pad、1 = 開始、2 = 結束。繁體字常被拆成位元組。
+  \item \code{nn.Embedding} = 查表 = one-hot 乘矩陣，把 \code{(B,T)} 變成 \code{(B,T,C)}。
+  \item 訓練目標：每個位置預測下一個 token。logits $\rightarrow$ softmax $\rightarrow$ 交叉熵 $=-\log p_{\text{答案}}$。
+  \item 隨機模型的 loss $\approx\ln(\text{詞表大小})$；perplexity $=e^{L}$。
+  \item 生成 = 取最後一個位置的 logits、選一個 token、接上去、重複。
+\end{itemize}
+
+\begin{trybox}[接下來]
+\code{lab.ipynb} 共 7 題：看中文的 UTF-8 位元組、從零實作 BPE、玩 MiniMind 的 tokenizer、驗證 embedding = one-hot 乘矩陣、手算交叉熵並驗證隨機 MiniMind 的 loss $\approx\ln 6400$，最後用 MiniMind 的 README 當語料訓練一個 bigram 模型並生成文字。
+\end{trybox}
+
+
+\section{對照 MiniMind 程式碼}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 出現在哪裡 \\
+\midrule
+詞表大小 6400、特殊 token 編號 & \code{model\_minimind.py} 18–20 等 & 設定檔 \\
+Embedding（查表） & 206、219 & \code{embed\_tokens} \\
+logits（\code{lm\_head}） & 246、253 & $768\to6400$ \\
+權重共享 & 247 & \\
+錯位、交叉熵、$-100$ & 256–257 & \\
+padding 標成 $-100$ & \code{lm\_dataset.py} 57 & \\
+生成迴圈 & 262–293 & 第 6 課逐行解析 \\
+訓練 tokenizer 的範例 & \code{trainer/train\_tokenizer.py} & README 不建議重新訓練 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{習題}
+\begin{enumerate}
+  \item 對字串 \code{abababcab} 手算兩輪 BPE 合併，寫出每輪的詞表與切分結果。
+  \item 為什麼 byte-level 的 tokenizer 永遠不會遇到「沒見過的字」？代價是什麼？
+  \item 證明：one-hot 向量 $e_i$ 乘上矩陣 $W$，得到 $W$ 的第 $i$ 列。
+  \item 一個模型對正確答案的機率是 0.25，這個位置的 loss 是多少？perplexity 呢？
+  \item 用 4.3 節推導框的梯度公式：$z=(0,0,0)$、答案是編號 1（第二個），梯度是多少？
+  \item 如果詞表從 6400 擴大到 32000，隨機模型的起始 loss 是多少？embedding 表多大（$C=768$）？
+  \item 為什麼 bigram 的 loss 降不到 0？它的根本限制是什麼？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Sennrich, Haddow, Birch, \emph{Neural Machine Translation of Rare Words with Subword Units}, 2016.——BPE 用於語言。
+  \item Kudo \& Richardson, \emph{SentencePiece}, 2018.
+  \item Mikolov et al., \emph{Efficient Estimation of Word Representations in Vector Space}（word2vec）, 2013.
+  \item Shannon, \emph{Prediction and Entropy of Printed English}, 1951.
+  \item Karpathy，〈Let's build the GPT Tokenizer〉影片。
+\end{itemize}
+
+\end{document}

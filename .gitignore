@@ -3,4 +3,4 @@ __pycache__/
 .DS_Store
 out
 website/
-docs-minimind/
+docs-minimind/_lab_tmp/

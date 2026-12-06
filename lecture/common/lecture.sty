@@ -1,0 +1,102 @@
+% MiniMind 自學講義 共用樣式（XeLaTeX）
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{lecture}
+
+\RequirePackage[a4paper,margin=2.3cm,headheight=14pt]{geometry}
+\RequirePackage{fontspec}
+\RequirePackage{xeCJK}
+\setmainfont{TeX Gyre Pagella}
+\setsansfont{Fira Sans}
+\setmonofont{Noto Sans Mono}[Scale=0.88]
+\setCJKmainfont{Noto Serif CJK TC}[BoldFont=Noto Serif CJK TC Bold]
+\setCJKsansfont{Noto Sans CJK TC}[BoldFont=Noto Sans CJK TC Bold]
+\setCJKmonofont{Noto Sans CJK TC}[Scale=0.88]
+\linespread{1.25}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+
+\RequirePackage{amsmath,amssymb}
+\RequirePackage{xcolor}
+\RequirePackage{graphicx}
+\RequirePackage{booktabs,tabularx,array}
+\RequirePackage{enumitem}
+\setlist{itemsep=0.15em,topsep=0.3em}
+\RequirePackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes,calc,fit,matrix,decorations.pathreplacing}
+\PassOptionsToPackage{cache=false}{minted}
+\RequirePackage[minted]{tcolorbox}
+\tcbuselibrary{skins,breakable}
+\RequirePackage{fancyhdr}
+\RequirePackage{titlesec}
+\RequirePackage{needspace}
+\RequirePackage[hidelinks]{hyperref}
+\RequirePackage{xurl}
+
+% ---------- 顏色 ----------
+\definecolor{accent}{HTML}{1F5FA8}
+\definecolor{icbg}{HTML}{FFF6E5}\definecolor{icfr}{HTML}{D9822B}
+\definecolor{mmbg}{HTML}{EAF3EA}\definecolor{mmfr}{HTML}{2E7D32}
+\definecolor{warnbg}{HTML}{FDECEA}\definecolor{warnfr}{HTML}{C62828}
+\definecolor{trybg}{HTML}{EEF0FA}\definecolor{tryfr}{HTML}{3949AB}
+\definecolor{codebg}{HTML}{F7F7F7}
+\definecolor{derivbg}{HTML}{F5F5F5}\definecolor{derivfr}{HTML}{616161}
+
+% ---------- 標題樣式 ----------
+\titleformat{\section}{\sffamily\Large\bfseries\color{accent}}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\sffamily\large\bfseries}{\thesubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{1.4em}{0.6em}
+\titlespacing*{\subsection}{0pt}{1.0em}{0.4em}
+
+% ---------- 章名（各章用 \renewcommand{\lecturechapter}{...} 覆寫）----------
+\newcommand{\lecturechapter}{第 0 章 基礎}
+
+% ---------- 頁首頁尾 ----------
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily\color{gray}MiniMind 自學講義 · \lecturechapter}
+\fancyhead[R]{\small\sffamily\color{gray}\lecturetitle}
+\fancyfoot[C]{\small\sffamily\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+% ---------- 程式碼 ----------
+\setminted{fontsize=\small,breaklines,breakanywhere,autogobble,tabsize=4,frame=leftline,framerule=2.2pt,rulecolor=accent!35,framesep=7pt,xleftmargin=2pt}
+\newcommand{\code}[1]{\texttt{#1}}
+
+
+% ---------- 方塊 ----------
+\newtcolorbox{icbox}[1][]{enhanced,breakable,colback=icbg,colframe=icfr,
+  fonttitle=\sffamily\bfseries,title={IC 類比\ifx&#1&\else：#1\fi},boxrule=0.6pt,arc=2pt,before upper={\raggedright},before={\par\needspace{7\baselineskip}\smallskip}}
+\newtcolorbox{mmbox}[1][]{enhanced,breakable,colback=mmbg,colframe=mmfr,
+  fonttitle=\sffamily\bfseries,title={MiniMind 對照\ifx&#1&\else：#1\fi},boxrule=0.6pt,arc=2pt,before upper={\raggedright},before={\par\needspace{7\baselineskip}\smallskip}}
+\newtcolorbox{warnbox}[1][]{enhanced,breakable,colback=warnbg,colframe=warnfr,
+  fonttitle=\sffamily\bfseries,title={注意\ifx&#1&\else：#1\fi},boxrule=0.6pt,arc=2pt,before upper={\raggedright},before={\par\needspace{7\baselineskip}\smallskip}}
+\newtcolorbox{trybox}[1][]{enhanced,breakable,colback=trybg,colframe=tryfr,
+  fonttitle=\sffamily\bfseries,title={動手試試\ifx&#1&\else：#1\fi},boxrule=0.6pt,arc=2pt,before upper={\raggedright},before={\par\needspace{7\baselineskip}\smallskip}}
+
+\newtcolorbox{derivbox}[1][]{enhanced,breakable,colback=derivbg,colframe=derivfr,
+  fonttitle=\sffamily\bfseries,title={推導\ifx&#1&\else：#1\fi},boxrule=0.6pt,arc=2pt,before={\par\needspace{7\baselineskip}\smallskip}}
+\newtcolorbox{histbox}[1][]{enhanced,breakable,colback=white,colframe=accent!60,
+  fonttitle=\sffamily\bfseries,title={歷史\ifx&#1&\else：#1\fi},boxrule=0.6pt,arc=2pt,before upper={\raggedright},before={\par\needspace{7\baselineskip}\smallskip}}
+
+% ---------- 封面 ----------
+\newcommand{\lecturetitle}{}
+\newcommand{\makelecturetitle}[4]{%
+  % #1 課號  #2 標題  #3 一句話目標  #4 預估時間
+  \renewcommand{\lecturetitle}{第 #1 課　#2}%
+  \thispagestyle{empty}
+  \begin{tikzpicture}[remember picture,overlay]
+    \fill[accent] (current page.north west) rectangle ([yshift=-5.2cm]current page.north east);
+    \node[anchor=north west,text=white,font=\sffamily\small] at ([xshift=2.3cm,yshift=-1.4cm]current page.north west)
+      {MiniMind 自學講義 · \lecturechapter};
+    \node[anchor=north west,text=white,font=\sffamily\bfseries\fontsize{26}{30}\selectfont] at ([xshift=2.3cm,yshift=-2.2cm]current page.north west)
+      {第 #1 課　#2};
+    \node[anchor=north west,text=white!85!accent,font=\sffamily] at ([xshift=2.3cm,yshift=-3.6cm]current page.north west)
+      {#3\quad·\quad 預估時間 #4};
+  \end{tikzpicture}
+  \vspace*{3.2cm}
+}
+
+\newenvironment{goals}{\begin{tcolorbox}[colback=white,colframe=accent,boxrule=0.6pt,arc=2pt,
+  fonttitle=\sffamily\bfseries,title=這一課結束後你會]\begin{itemize}}{\end{itemize}\end{tcolorbox}}
+
+\endinput

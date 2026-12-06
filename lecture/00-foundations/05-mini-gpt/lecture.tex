@@ -1,0 +1,883 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+
+\begin{document}
+\makelecturetitle{5}{Transformer 與 GPT}{從「猜下一個字」出發，一步一步造出 GPT}{10–12 小時}
+
+\begin{goals}
+  \item 用自己的話說清楚：語言模型在做什麼、為什麼「猜下一個字」就夠了
+  \item 知道 Transformer 出現之前的做法（n-gram、RNN），以及它們卡在哪裡
+  \item 從「把前面的字平均起來」這個最簡單的想法出發，自己推出 attention 的公式，並能用紙筆算一個小例子
+  \item 證明為什麼要除以 $\sqrt d$、為什麼 attention 不知道字的順序
+  \item 說出多頭、FFN、殘差、正規化各自在解決什麼問題
+  \item 會估算一個 Transformer 有多少參數、算一個字要多少運算
+  \item 把本課每一條公式，對應到 MiniMind 程式碼的哪一行、怎麼寫的
+\end{goals}
+
+\textbf{先修}：第 1–4 課。數學上只需要：矩陣乘法、向量內積（$a\cdot b=|a||b|\cos\theta$）、$e^x$ 與對數、微積分的鏈鎖律與商的微分法則、機率的期望值 $\mathbb{E}$、變異數與「獨立」。
+
+\textbf{怎麼讀這一課}：這是整份講義最重要的一課。每個新東西都會照同一個順序出現——\textbf{先用一句白話講它要做什麼 → 再打個比方 → 再用幾個小數字手算一次 → 最後才寫成公式}。灰色的「推導」框是比較完整的數學證明，第一次讀可以先看結論，回頭再細看。
+
+\section{語言模型到底在做什麼}
+
+\subsection{一個猜字遊戲}
+手機輸入法打出「今天天氣」，上面會跳出「很好」「不錯」「如何」讓你選。它在做的事情就是：\textbf{看著前面已經打的字，猜下一個字是什麼}。
+
+語言模型做的就是這件事，只是猜得非常非常準。更精確地說，它不是只猜一個答案，而是對詞表裡\textbf{每一個}字都給一個機率。例如看到「今天天氣」：
+\begin{center}\small
+\begin{tabular}{lccccc}
+\toprule
+下一個字 & 很 & 不 & 真 & 如 & （其他 6000 多個字） \\
+\midrule
+機率 & 0.35 & 0.20 & 0.15 & 0.10 & 加起來 0.20 \\
+\bottomrule
+\end{tabular}
+\end{center}
+所有機率加起來是 1。寫成數學符號：前面的字叫 $x_1,\dots,x_{t-1}$（簡寫 $x_{<t}$），模型要給出 $p(x_t\mid x_{<t})$，讀作「已知前面是 $x_{<t}$ 的情況下，下一個字是 $x_t$ 的機率」。
+
+\subsection{為什麼「猜下一個字」就夠了}
+我們真正想要的，是一個能評估\textbf{整句話}有多合理的模型，也就是整句話的機率 $p(x_1,x_2,\dots,x_T)$。好消息是：整句話的機率，可以\textbf{完全精確地}拆成一連串「猜下一個字」的機率相乘。
+
+用「我 愛 貓」三個字當例子。假設：
+\begin{itemize}
+  \item 一句話以「我」開頭的機率是 0.1
+  \item 已知開頭是「我」，下一個字是「愛」的機率是 0.2
+  \item 已知前面是「我愛」，下一個字是「貓」的機率是 0.05
+\end{itemize}
+那「我愛貓」這整句的機率就是 $0.1\times0.2\times0.05=0.001$。這不是近似，是機率的基本規則（\textbf{鏈鎖律}）：
+\[
+p(x_1,\dots,x_T)=p(x_1)\,p(x_2\mid x_1)\,p(x_3\mid x_1,x_2)\cdots=\prod_{t=1}^{T}p(x_t\mid x_{<t})
+\]
+（第一項 $p(x_1)$ 的「前文」是空的，怎麼猜？實務上會在每段文字最前面放一個開始符號，例如第 4 課的 \code{<|im\_start|>}，讓第一個字也有前文可看。）
+
+所以只要學會「猜下一個字」，就等於學會了整個語言的機率分布。而且這個模型還能\textbf{寫文章}：猜出下一個字，把它接到後面，再猜下一個，一直重複。這種「一次產生一個，每次都看著前面已經產生的東西」的方式叫\textbf{自迴歸}（autoregressive）。GPT 全系列，以及 MiniMind，都是自迴歸模型。
+
+\subsection{真正難的地方}
+鏈鎖律告訴我們要做什麼，但沒告訴我們怎麼做。困難在於「前文」：
+\begin{enumerate}
+  \item \textbf{長度不固定}。猜第 2 個字時前文只有 1 個字，猜第 1000 個字時前文有 999 個字。我們需要一個能吃進\textbf{任意長度}前文的函數。
+  \item \textbf{重要的資訊可能在很遠的地方}。「小明昨天去了圖書館，……（中間 300 字）……，他在那裡遇到了」，要猜下一個字是誰，得記得 300 字之前的「小明」與「圖書館」。
+\end{enumerate}
+接下來看看在 Transformer 出現之前，大家怎麼處理這兩個困難。
+
+\section{在 Transformer 之前}
+
+\subsection{n-gram：只看最近幾個字}
+第 4 課的 bigram 只看前 1 個字來猜下一個字，做法是「數數看」：在訓練資料裡，「天」後面接「氣」出現幾次、接「空」出現幾次……換成比例就是機率。推廣成看前 $n-1$ 個字，叫 \textbf{n-gram}。
+
+它有兩個根本問題：
+\begin{itemize}
+  \item \textbf{看不遠}。窗口外面的字，模型完全看不到。上面「小明」的例子，n-gram 毫無辦法。
+  \item \textbf{組合爆炸}。詞表有 6400 個字，看前 3 個字的話，前文有 $6400^3\approx2.6\times10^{11}$（兩千六百億）種可能。訓練資料再大，絕大多數組合都一次也沒出現過，數不出機率。
+\end{itemize}
+
+\subsection{RNN：一邊讀一邊做筆記}
+\textbf{一句話}：RNN（循環神經網路）準備一張固定大小的「筆記」，每讀一個字，就根據舊筆記和新的字，改寫出一張新筆記；要猜下一個字時，只看最新的那張筆記。
+
+筆記是一個向量 $h_t$（例如 512 個數字）。每讀一個字，就拿它的 embedding 向量 $x_t$（第 4 課）更新一次（RNN 的文獻習慣把向量寫成直的、矩陣乘在左邊，這裡照這個慣例）：
+\[
+h_t=\tanh(W h_{t-1}+U x_t+b)
+\]
+$W$、$U$、$b$ 是要訓練的參數，$\tanh$ 把每個數字壓到 $-1$ 到 $1$ 之間。猜下一個字時，把 $h_t$ 乘上一個矩陣變成 6400 個分數，再轉成機率。
+
+因為筆記大小固定，不管前文多長都能處理——第一個困難解決了。但 RNN 有兩個大問題：
+
+\textbf{問題一：只能一個一個算。}$h_t$ 要等 $h_{t-1}$ 算完才能算，$h_{t-1}$ 又要等 $h_{t-2}$……1000 個字就要排隊算 1000 步。GPU 有幾千個運算核心，擅長「很多事情同時做」，但這種排隊的工作它幫不上忙，訓練很慢。
+
+\textbf{問題二：前面的事情很快就忘了。}這就像「傳話遊戲」：第一個人說的話，經過 50 個人傳下去，早就面目全非。在 RNN 裡，第 1 個字的資訊要影響第 50 步，得經過 49 次改寫；更糟的是，訓練時用來修正參數的梯度也要反過來穿過這 49 次改寫，往往在半路就消失了。
+
+\begin{derivbox}[RNN 的梯度為什麼會消失]
+第 2 課說過，訓練靠的是梯度：loss 對某個參數的偏微分。要讓第 $k$ 步的筆記 $h_k$ 學到東西，需要 $\partial h_t/\partial h_k$。用鏈鎖律一步一步往回乘：
+\[
+\frac{\partial h_t}{\partial h_k}=\frac{\partial h_t}{\partial h_{t-1}}\cdot\frac{\partial h_{t-1}}{\partial h_{t-2}}\cdots\frac{\partial h_{k+1}}{\partial h_k}
+\]
+一共 $t-k$ 個因子相乘。
+
+\textbf{向量對向量的偏微分是一張表。}$h_t$ 有 512 個數，$h_{t-1}$ 也有 512 個數，「$h_{t-1}$ 的每個數動一點點，$h_t$ 的每個數各動多少」需要一張 $512\times512$ 的表：第 $i$ 列第 $j$ 欄是 $\partial h_{t,i}/\partial h_{t-1,j}$。這張表叫 \textbf{Jacobian 矩陣}。它跟第 2 課學的梯度接得起來：loss 對 $h_k$ 的梯度 = loss 對 $h_t$ 的梯度，往回乘上這一串 Jacobian。
+
+\textbf{這張表長什麼樣？}令 $a=Wh_{t-1}+Ux_t+b$，則 $h_{t,i}=\tanh(a_i)$。由鏈鎖律，$\partial h_{t,i}/\partial h_{t-1,j}=\tanh'(a_i)\,W_{ij}$：也就是 $W$ 的第 $i$ 列整列乘上 $\tanh'(a_i)$。「每一列乘上不同的數」寫成矩陣，就是左乘一個對角矩陣 $\mathrm{diag}\big(\tanh'(a)\big)$（對角線上放 $\tanh'(a_1),\tanh'(a_2),\dots$，其他是 0）：
+\[
+\frac{\partial h_i}{\partial h_{i-1}}=\mathrm{diag}\big(\tanh'(a)\big)\,W,\qquad 0<\tanh'\le1
+\]
+
+先用純量想像：如果每個因子大約是 0.5，相隔 50 步就是 $0.5^{50}\approx8.9\times10^{-16}$，幾乎是 0——梯度\textbf{消失}了，模型根本學不到「50 步之前的字」和「現在」的關係。反過來如果每個因子大約是 1.1，$1.1^{50}\approx117$，梯度\textbf{爆炸}，訓練會不穩定。
+
+矩陣的情況也一樣：$\mathrm{diag}(\tanh')$ 最多把向量放大 1 倍，如果 $W$ 的最大奇異值（可以理解成「矩陣能把向量放大的最大倍數」）也小於 1，每個因子都會把梯度縮小，乘積的大小隨距離指數衰減。重點是：\textbf{相隔越遠，經過的乘法越多}，這是 RNN 結構本身造成的。
+\end{derivbox}
+
+1997 年的 \textbf{LSTM}（Hochreiter \& Schmidhuber）在 RNN 裡加了幾個「閘門」，像開關一樣決定筆記的哪些部分要保留、哪些要改寫，讓資訊比較不容易在傳遞中流失。（負責「遺忘」的那道閘門是 Gers 等人 2000 年才加上的。）LSTM 在 2010 年代成為語言任務的主流，但它仍然要一個字一個字排隊算。
+
+\begin{icbox}[RNN ≈ 串行的有限狀態機]
+RNN 就是一個 FSM：一個狀態暫存器 $h$，每個 cycle 吃一筆輸入、更新一次狀態。處理 1000 筆輸入就是 1000 個 cycle，加再多硬體也縮短不了延遲，因為每一步都依賴上一步的結果。等一下會看到，Transformer 的做法是把整條序列攤開，用一個大陣列\textbf{一次}算完——用面積（運算量）換延遲，正好對上 GPU 的強項。
+\end{icbox}
+
+\subsection{注意力的誕生：翻譯時回頭看原文}
+2014 年，用神經網路做翻譯（神經機器翻譯）剛起步，代表做法是 \textbf{seq2seq}（Sutskever、Vinyals、Le；Cho 等）：用一個 RNN 把整句原文讀完，壓成\textbf{一張}筆記，再用另一個 RNN 看著這張筆記寫出譯文。（當時業界主流仍是「以片語為單位」的統計翻譯。）問題很明顯：一句 50 個字的原文，全部要塞進一張固定大小的筆記；Cho 等人（2014）就觀察到這種模型句子越長翻得越差。
+
+同一年，Bahdanau、Cho、Bengio 提出一個很符合直覺的改進：人在翻譯的時候，不會把原文背下來再翻，而是\textbf{寫每一個字時都回頭看原文}，而且每次看的重點不一樣——翻到動詞時看原文的動詞，翻到名詞時看原文的名詞。他們讓模型在產生每個譯文字時：
+\begin{enumerate}
+  \item 拿目前的狀態，跟原文每個位置的筆記 $h_j$ 比一比，算出一個「相關分數」$z_j$；
+  \item 把分數轉成加起來等於 1 的權重 $\alpha_j$；
+  \item 用這些權重把原文各位置的筆記加權平均：$c=\sum_j\alpha_j h_j$，拿 $c$ 幫忙決定譯文的下一個字。
+\end{enumerate}
+這就是\textbf{注意力}（attention）：每次都決定要「注意」原文的哪些地方。他們算分數的方式是 $z_j=v^{\mathsf T}\tanh(W' s+U' h_j)$（$s$ 是譯文端目前的狀態；$v$、$W'$、$U'$ 是另一組要學的參數，跟上面 RNN 的 $W$、$U$ 無關），叫做「加法式注意力」。翻譯長句的品質因此大幅提升。
+
+\subsection{Attention Is All You Need}
+
+\begin{histbox}[Transformer 的誕生（Vaswani 等, 2017）]
+三年後，Google 的八位作者發表了〈Attention Is All You Need〉。標題就是主張：既然注意力這麼好用，乾脆\textbf{把 RNN 整個拿掉}，只用注意力。不只是譯文看原文，連原文自己、譯文自己的每個字，也都用注意力去看同一句話裡的其他字——這叫\textbf{自注意力}（self-attention）。
+
+論文第 4 節用三個指標比較 self-attention 與 RNN（$n$ 是句子長度，$d$ 是向量維度）：
+\begin{center}\small
+\begin{tabular}{lccc}
+\toprule
+ & 每層運算量 & 必須排隊的步數 & 兩個字之間最遠隔幾步 \\
+\midrule
+Self-attention & $O(n^2 d)$ & $O(1)$ & $O(1)$ \\
+RNN & $O(n d^2)$ & $O(n)$ & $O(n)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+怎麼讀這張表：
+\begin{itemize}
+  \item \textbf{每層運算量}：RNN 每一步做一次 $d\times d$ 矩陣乘向量（約 $d^2$），共 $n$ 步，所以是 $nd^2$；self-attention 每兩個字比一次（$n^2$ 對），每次是 $d$ 維內積，所以是 $n^2d$。
+  \item \textbf{必須排隊的步數}：$O(1)$ 代表可以完全平行，RNN 要排 $n$ 步。
+  \item \textbf{最遠隔幾步}：第 1 個字的資訊要經過幾次運算才傳得到第 $n$ 個字。self-attention 一步直達，沒有傳話遊戲。
+\end{itemize}
+代價是運算量跟 $n^2$ 成正比（每個字都要跟每個字比一次）。
+
+論文的基本款（base）模型：6 層編碼器 + 6 層解碼器，向量維度 $d_{\text{model}}=512$，8 個注意力頭，每頭 64 維，FFN 中間層 2048，約 6500 萬參數，在 8 張 P100 GPU 上訓練 12 小時，就在英德翻譯上（用 BLEU 分數衡量，這是比對機器譯文與人工譯文相似度的常用指標，越高越好）超越了當時所有的模型。大型（big）版本 2.13 億參數，英德翻譯 BLEU 分數 28.4，創下新紀錄。（P100 是當時 NVIDIA 的資料中心 GPU。）
+\end{histbox}
+
+原始 Transformer 是為翻譯設計的，有「編碼器」（讀原文）和「解碼器」（寫譯文）兩半。之後分成三條路：
+\begin{itemize}
+  \item \textbf{只用解碼器}（decoder-only）：OpenAI 的 GPT 系列。拿掉原文，只剩「看著前文猜下一個字」。這就是本課要造的東西，也是今天幾乎所有大型語言模型（包括 MiniMind）的架構。
+  \item \textbf{只用編碼器}：Google 的 BERT（2018）。每個字可以同時看左右兩邊，擅長理解（分類、搜尋），但不擅長生成。
+  \item \textbf{兩者都用}：Google 的 T5（2019）。
+\end{itemize}
+
+\section{Self-attention：一步一步造出來}
+
+這一節我們不直接背公式，而是從一個很笨的想法開始，一步一步改良，最後自然得到 attention 的公式。
+
+先約定符號：一句話有 $T$ 個字，每個字已經用第 4 課的 embedding 變成一個 $C$ 維向量。\textbf{從這裡開始，位置從 0 數起}（跟程式一致），第 $t$ 個字的向量叫 $x_t$，是一個 $1\times C$ 的\textbf{橫列}向量（跟 PyTorch 一樣，向量乘矩陣寫成 $xW$）。把它們疊起來是一個 $T\times C$ 的矩陣 $X$，第 $t$ 列就是 $x_t$。我們的目標：為每個位置 $t$ 算出一個新向量 $y_t$，它要\textbf{包含前文的資訊}，用來猜下一個字。
+
+\subsection{第一版：把前面的字通通平均}
+最簡單的方式：$y_t$ 就是第 0 到第 $t$ 個字向量的平均。
+\[
+y_t=\frac{1}{t+1}\sum_{s=0}^{t}x_s
+\]
+例如 $T=4$：$y_0=x_0$，$y_1=\frac12(x_0+x_1)$，$y_2=\frac13(x_0+x_1+x_2)$，$y_3=\frac14(x_0+x_1+x_2+x_3)$。手算：$C=2$，$x_0=(1,0)$、$x_1=(0,2)$、$x_2=(3,1)$，則 $y_2=\frac13(1+0+3,\ 0+2+1)=(\frac43,\ 1)$。
+
+仔細看，這可以寫成一個矩陣乘法 $Y=AX$（每個 $x_t$、$y_t$ 都是一整列）：
+\[
+\underbrace{\begin{pmatrix}y_0\\y_1\\y_2\\y_3\end{pmatrix}}_{Y}
+=\underbrace{\begin{pmatrix}1&0&0&0\\ \frac12&\frac12&0&0\\ \frac13&\frac13&\frac13&0\\ \frac14&\frac14&\frac14&\frac14\end{pmatrix}}_{A\ (T\times T)}
+\underbrace{\begin{pmatrix}x_0\\x_1\\x_2\\x_3\end{pmatrix}}_{X\ (T\times C)}
+\]
+$A$ 的第 $t$ 列，就是「算 $y_t$ 時，每個字各占多少比重」。對角線右上方全是 0，代表\textbf{不看後面的字}。
+
+這個笨方法已經有兩個大優點：
+\begin{itemize}
+  \item \textbf{一次算完}：所有位置的 $y_t$ 用一個矩陣乘法同時算出來，不用排隊。
+  \item \textbf{沒有傳話遊戲}：$y_{999}$ 直接用到 $x_0$，中間不經過任何改寫。
+\end{itemize}
+缺點也很明顯：\textbf{每個字一樣重要}。「小明昨天去了圖書館，他在那裡遇到了」，要猜下一個字，「小明」「圖書館」顯然比「了」「，」重要得多。
+
+\subsection{第二版：重要的字多給一點權重}
+把 $A$ 裡的權重從「平均分配」改成「依重要程度分配」。做法分兩步：
+\begin{enumerate}
+  \item 給每一對 $(t,s)$ 一個\textbf{分數} $z_{ts}$：位置 $t$ 覺得位置 $s$ 有多重要。分數可以是任何實數。
+  \item 把分數轉成\textbf{權重}：每個都是正數、加起來等於 1。
+\end{enumerate}
+第二步用的就是第 4 課把 logits 變成機率的 \textbf{softmax}，這裡又派上用場：
+\[
+\alpha_{ts}=\frac{e^{z_{ts}}}{\sum_{s'}e^{z_{ts'}}}
+\]
+先對每個分數取 $e^x$（保證是正數，而且分數越高、放大越多），再除以總和（保證加起來是 1）。手算一次：三個分數 $(2,1,0)$：
+\[
+e^2=7.39,\ e^1=2.72,\ e^0=1,\ \text{總和}=11.11\quad\Rightarrow\quad\alpha=(0.665,\ 0.245,\ 0.090)
+\]
+分數最高的拿到最多權重，但其他人也分得到一點。這就是名字的由來：它是「軟性的最大值」（soft max）——真正的 max 會把 100\% 給第一名，softmax 則是「第一名拿最多，其他人按比例拿一些」。如果三個分數都一樣，權重就是 $(\frac13,\frac13,\frac13)$，退回第一版的平均。
+
+\textbf{怎麼不看後面的字？}把不准看的位置（$s>t$）的分數設成 $-\infty$。因為 $e^{-\infty}=0$，這些位置的權重自動變成 0，而剩下的權重仍然加起來是 1。這叫\textbf{因果遮罩}（causal mask），3.7 節會再詳細講。
+
+\subsection{第三版：分數從哪裡來？Query、Key、Value}
+現在問題變成：分數 $z_{ts}$ 要怎麼算？我們希望它由\textbf{字的內容}決定。
+
+\textbf{比喻：在圖書館找書。}你帶著一個\textbf{問題}走進圖書館（例如「我想找跟恐龍有關的書」）。每本書的書背上貼著\textbf{標籤}（「動物」「歷史」「烹飪」）。你拿問題去比對每本書的標籤，越相關的書，你就越仔細地讀它的\textbf{內容}。最後你腦中得到的，是各本書內容依相關程度混合起來的結果。
+
+Self-attention 裡，每個字同時扮演三個角色，所以從它的向量 $x_t$ 變出三個新向量：
+\[
+q_t=x_tW_Q\ \ (\text{Query，問題}),\qquad k_t=x_tW_K\ \ (\text{Key，標籤}),\qquad v_t=x_tW_V\ \ (\text{Value，內容})
+\]
+\begin{itemize}
+  \item \textbf{Query} $q_t$：位置 $t$ 想找什麼樣的資訊。
+  \item \textbf{Key} $k_s$：位置 $s$ 貼在身上、讓別人比對的標籤。
+  \item \textbf{Value} $v_s$：位置 $s$ 被選中時，交出去的內容。
+\end{itemize}
+$W_Q$、$W_K$、$W_V$ 是三個 $C\times d$ 的矩陣（跟 3.1 節的平均矩陣 $A$ 無關），都是\textbf{訓練出來的}。分數用 query 和 key 的\textbf{內積}：
+\[
+z_{ts}=q_t\cdot k_s=\sum_{i=1}^{d}q_{t,i}\,k_{s,i}
+\]
+由線代的 $a\cdot b=|a||b|\cos\theta$，兩個向量方向越接近（夾角 $\theta$ 越小）、長度越長，內積越大。所以「問題」和「標籤」越對得上，分數越高。$d$ 是 $q$、$k$ 的維度，通常比 $C$ 小，第 4 節會看到為什麼。
+
+\textbf{為什麼要三個不同的向量，不能直接用 $x_t\cdot x_s$？}因為「我在找的東西」跟「我自己是什麼」通常不一樣。代名詞「他」要找的是前面的人名，但「他」這個字本身並不像人名；如果直接比 $x_\text{他}\cdot x_\text{小明}$，兩者未必相似。有了 $W_Q$ 和 $W_K$，模型可以學到「『他』的問題」要對上「人名的標籤」。同樣地，被找到之後要傳出什麼資訊（$W_V$），也不必跟用來被比對的標籤一樣。
+
+\begin{icbox}[Attention = 軟性的 CAM]
+CAM（content-addressable memory）拿一個 search key 同時跟所有 entry 的 tag 比對，找出命中的那一格，再從旁邊的 RAM 讀出 data（全相聯 TLB 就是這樣）。Attention 是它的「軟性」版本：query 是 search key、key 是 tag、value 是 data；比對結果不是 0/1 的命中，而是 softmax 後的權重；輸出不是讀出一格，而是所有格子的 data 依權重混合。而且 tag、data、search key 都是從輸入算出來的，比對規則（$W_Q$、$W_K$）是學出來的。
+\end{icbox}
+
+\subsection{手算一個完整的例子}
+句子「貓 吃 魚」，$T=3$。為了好算，假設每個字的 $q,k,v$ 已經算好，都是 2 維（$d=2$）：
+\begin{center}\small
+\begin{tabular}{ccccc}
+\toprule
+位置 & 字 & query $q_s$ & key $k_s$ & value $v_s$ \\
+\midrule
+0 & 貓 & （不需要） & $(2,0)$ & $(1,0)$ \\
+1 & 吃 & $(0,2)$ & $(0,1)$ & $(0,1)$ \\
+2 & 魚 & $(1,0)$ & $(1,1)$ & $(1,1)$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+看最後一個位置「魚」，它的 query 是 $q_2=(1,0)$。它可以看全部 3 個字（包括自己）：
+\begin{enumerate}
+  \item \textbf{算分數}：$q_2\cdot k_0=1\cdot2+0\cdot0=2$，$q_2\cdot k_1=0$，$q_2\cdot k_2=1$。
+  \item \textbf{除以 $\sqrt d=\sqrt2\approx1.414$}（先照做，理由 3.6 節講）：$(1.414,\ 0,\ 0.707)$。
+  \item \textbf{softmax}：$e^{1.414}=4.11$，$e^{0}=1$，$e^{0.707}=2.03$，總和 $7.14$，權重 $\alpha=(0.576,\ 0.140,\ 0.284)$。
+  \item \textbf{加權平均 value}：$y_2=0.576\,(1,0)+0.140\,(0,1)+0.284\,(1,1)=(0.860,\ 0.424)$。
+\end{enumerate}
+「魚」分給「貓」的注意力權重是 58\%。在這個虛構的例子裡，「魚」的問題跟「貓」的標籤最對得上。位置 1「吃」只能看「貓」和「吃」兩個字（習題 3 請你算）；位置 0「貓」只能看自己，權重是 100\%，所以 $y_0=v_0$。把三個位置的權重排成一張表，就是下一節的圖。
+
+\subsection{寫成矩陣：所有位置一次算完}
+上面是一個位置一個位置算的。把所有位置的 $q_t,k_t,v_t$ 疊成矩陣 $Q=XW_Q$、$K=XW_K$、$V=XW_V$（都是 $T\times d$），那麼：
+\begin{itemize}
+  \item $QK^{\mathsf T}$ 是一個 $T\times T$ 的表，第 $t$ 列第 $s$ 欄就是 $q_t\cdot k_s$——\textbf{所有分數一次算好}。
+  \item 每一列做 softmax，得到權重表（就是第一版的 $A$，只是權重不再平均）。
+  \item 權重表乘 $V$，第 $t$ 列就是 $y_t$。
+\end{itemize}
+合起來就是 Transformer 論文裡最有名的公式：
+\[
+\boxed{\ \mathrm{Attention}(Q,K,V)=\mathrm{softmax}\!\Big(\frac{QK^{\mathsf T}}{\sqrt d}+M\Big)V\ }
+\]
+$M$ 是遮罩矩陣：右上方（$s>t$）是 $-\infty$，其他是 0。
+
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily]
+  \def\cs{1.05}
+  \foreach \r/\a/\b/\c in {0/1.000/0/0, 1/0.196/0.804/0, 2/0.576/0.140/0.284} {
+    \foreach \v [count=\k from 0] in {\a,\b,\c} {
+      \ifnum\k>\r
+        \fill[gray!25] (\k*\cs,-\r*\cs) rectangle ++(\cs,-\cs);
+        \node at (\k*\cs+\cs/2,-\r*\cs-\cs/2) {\scriptsize 遮住};
+      \else
+        \pgfmathsetmacro{\pct}{\v*80}
+        \fill[accent!\pct] (\k*\cs,-\r*\cs) rectangle ++(\cs,-\cs);
+        \node at (\k*\cs+\cs/2,-\r*\cs-\cs/2) {\v};
+      \fi
+    }
+  }
+  \draw[step=\cs] (0,0) grid (3*\cs,-3*\cs);
+  \foreach \w [count=\k from 0] in {貓,吃,魚} {
+    \node[above] at (\k*\cs+\cs/2,0) {\w};
+    \node[left] at (0,-\k*\cs-\cs/2) {\w};
+  }
+  \node[above] at (1.5*\cs,0.45) {key（被看的字，$s$）};
+  \node[rotate=90,above] at (-0.55,-1.5*\cs) {query（正在算的字，$t$）};
+  \node[anchor=west,align=left] at (3.4*\cs,-1.5*\cs) {每一列加起來是 1\\右上角被遮罩擋住，權重是 0\\這張表 $\times V$ 就得到每個位置的輸出};
+\end{tikzpicture}
+\end{center}
+
+\textbf{運算量}：$QK^{\mathsf T}$ 是 $(T\times d)\times(d\times T)$，要做 $T^2d$ 次乘法；乘 $V$ 也是 $T^2d$。所以跟句子長度的\textbf{平方}成正比：長度變 2 倍，這部分的運算變 4 倍，而且要存一張 $T\times T$ 的表。這是 Transformer 處理長文的主要瓶頸，第 8 課會講怎麼緩解。
+
+\subsection{為什麼要除以 $\sqrt d$}
+\textbf{一句話}：不除的話，維度一大，分數就會變得很大，softmax 會變成「第一名全拿」，模型就學不動了。
+
+先看 softmax 在分數很大時會怎樣。把剛才的分數 $(2,1,0)$ 放大 10 倍變成 $(20,10,0)$：
+\[
+\mathrm{softmax}(20,10,0)\approx(0.99995,\ 0.000045,\ 0.000000002)
+\]
+幾乎 100\% 給第一名。這時候稍微改一下分數，權重幾乎不動——就像一個已經被推到底的開關，再推也沒反應。對訓練來說，這代表\textbf{梯度幾乎是 0}。
+
+\begin{derivbox}[分數為什麼會隨維度變大，以及 softmax 的飽和]
+\textbf{(1) 內積的變異數等於維度。}這是 Transformer 原論文 3.2.1 節腳註裡的論證。假設 $q$ 和 $k$ 的每一維都是獨立的隨機數，平均 0、變異數 1。內積 $q\cdot k=\sum_{i=1}^{d}q_ik_i$ 是 $d$ 項相加。每一項 $q_ik_i$：
+\[
+\mathbb{E}[q_ik_i]=\mathbb{E}[q_i]\,\mathbb{E}[k_i]=0,\qquad
+\mathrm{Var}(q_ik_i)=\mathbb{E}[q_i^2k_i^2]-\big(\mathbb{E}[q_ik_i]\big)^2=\mathbb{E}[q_i^2]\,\mathbb{E}[k_i^2]-0=1\times1=1
+\]
+用到兩件事：$\mathrm{Var}(X)=\mathbb{E}[X^2]-(\mathbb{E}X)^2$；以及獨立的隨機變數，乘積的期望值等於期望值的乘積。而 $\mathbb{E}[q_i^2]=\mathrm{Var}(q_i)+(\mathbb{E}q_i)^2=1+0=1$。$d$ 個獨立、變異數各為 1 的東西相加，變異數也相加：
+\[
+\mathrm{Var}(q\cdot k)=d,\qquad\text{標準差}=\sqrt d
+\]
+MiniMind 每個頭 $d=96$，分數的標準差約 $\sqrt{96}\approx9.8$——分數之間差個 20、30 是家常便飯，softmax 會嚴重偏向第一名。除以 $\sqrt d$ 之後：$\mathrm{Var}\big(\tfrac{q\cdot k}{\sqrt d}\big)=\tfrac{1}{d}\mathrm{Var}(q\cdot k)=1$，不管 $d$ 多大，分數的尺度都固定。
+
+（實測：用電腦隨機產生兩萬組 $d=96$ 的 $q,k$，內積的變異數是 96.3，跟理論一致。）
+
+\textbf{為什麼假設每一維的變異數是 1？}因為訓練剛開始時，參數是小的隨機數，加上 $q$、$k$ 之前有正規化（第 5.3 節），每一維大致就在這個尺度。也許你會問：模型不能自己把 $W_Q$、$W_K$ 學小一點嗎？問題在於，如果一開始分數就大到讓 softmax 飽和，梯度幾乎是 0（下一個框），模型連「把它們變小」都學不到。所以要在公式裡直接除掉。
+\end{derivbox}
+
+\begin{derivbox}[softmax 在「第一名全拿」時梯度趨近 0]
+設 $p=\mathrm{softmax}(z)$，$S=\sum_k e^{z_k}$，$p_i=e^{z_i}/S$。用商的微分法則，注意 $\partial S/\partial z_j=e^{z_j}$：
+\[
+i=j:\ \frac{\partial p_i}{\partial z_i}=\frac{e^{z_i}S-e^{z_i}e^{z_i}}{S^2}=p_i-p_i^2,\qquad
+i\ne j:\ \frac{\partial p_i}{\partial z_j}=\frac{0\cdot S-e^{z_i}e^{z_j}}{S^2}=-p_ip_j
+\]
+兩種情況合起來寫成
+\[
+\frac{\partial p_i}{\partial z_j}=p_i(\delta_{ij}-p_j),\qquad \delta_{ij}=\begin{cases}1&i=j\\0&i\ne j\end{cases}
+\]
+這張 $\partial p_i/\partial z_j$ 的表，就是 2.2 節推導框裡講的 Jacobian 矩陣。
+當 $p$ 接近 $(1,0,0,\dots)$ 時：
+\begin{itemize}
+  \item 第一名 $i=j=1$：$p_1(1-p_1)\approx1\times0=0$；
+  \item 其他任何組合，式子裡都乘到一個接近 0 的 $p$。
+\end{itemize}
+整個偏微分矩陣幾乎全為 0。梯度要穿過 softmax 才能回到 $q$、$k$，這裡被擋住了，$W_Q$、$W_K$ 就學不到東西。原論文提到，不做縮放時，維度大的點積注意力表現反而不如加法式注意力，他們推測原因就是這個。lab 第 4 題會讓你親眼看到：不除 $\sqrt d$ 時（$d=96$），每列最大權重的平均值約 0.83；除了之後只有約 0.11。
+\end{derivbox}
+
+\subsection{因果遮罩：考試不能偷看答案}
+\textbf{一句話}：訓練時整句話都在模型手上，必須用遮罩擋住，讓位置 $t$ 只能看到自己和前面的字。（看自己不算作弊：位置 $t$ 要猜的是第 $t+1$ 個字，第 $t$ 個字本來就是已知的前文。）
+
+訓練時，我們把一整句話（例如「我愛吃蘋果」）一次送進模型，讓每個位置都猜下一個字：位置 0（我）猜「愛」、位置 1（愛）猜「吃」……。但答案就在同一句話裡！如果位置 1 可以看到位置 2 的「吃」，它直接抄就好，什麼也學不到，到了真正生成時（後面的字還不存在）就會一塌糊塗。
+
+遮罩矩陣 $M$（$T=4$）長這樣，$-\infty$ 的地方就是「不准看」：
+\[
+M=\begin{pmatrix}0&-\infty&-\infty&-\infty\\0&0&-\infty&-\infty\\0&0&0&-\infty\\0&0&0&0\end{pmatrix}
+\]
+加到分數上、做 softmax 之後，右上角的權重全部是 0。
+
+\textbf{一次訓練 $T$ 題。}有了遮罩，一句長度 $T$ 的話送進去一次，就同時得到 $T$ 個「只看前文」的預測，正好對應鏈鎖律裡的每一項 $p(x_{t+1}\mid x_{\le t})$。loss 就是每個位置「正確答案的機率取 $-\log$」再平均（第 4 課的交叉熵）。這種「訓練時把正確的前文餵進去」的做法叫 \textbf{teacher forcing}。
+
+和 RNN 比較：RNN 訓練時也用 teacher forcing，但 $h_t$ 還是要等 $h_{t-1}$；Transformer 則是 $T$ 個位置\textbf{真正同時}算。不過\textbf{生成}時，兩者都只能一個字一個字產生——下一個字還不知道，沒辦法先算後面的。這是第 6 課的主題。
+
+\subsection{Attention 不知道字的順序}
+\textbf{一句話}：如果不另外告訴模型位置（也不加遮罩），attention 會把一句話當成一袋字，「狗咬人」和「人咬狗」對它來說是同一袋。
+
+用 3.4 節的數字試試：拿掉遮罩，「魚」看得到全部三個字，算出 $(0.860,0.424)$。把句子改成「魚 吃 貓」，「魚」移到位置 0，但它的 $q$、以及三個字的 $k$、$v$ 都沒變（它們只跟字的內容有關），三個分數還是那三個，只是排列順序不同，softmax 與加權平均的結果仍是 $(0.860,0.424)$。「魚」完全不知道自己換了位置。
+
+回頭看手算的例子：分數只跟 $q$、$k$ 的內容有關，跟「這個字在第幾個位置」完全無關。
+
+\begin{derivbox}[排列等變性]
+先拿掉遮罩。把句子的字重新排列，等於把 $X$ 的列重新排列，可以寫成左乘一個\textbf{置換矩陣} $P$（每列每欄恰好一個 1、其他是 0 的矩陣，它滿足 $P^{\mathsf T}P=I$）。輸入變成 $PX$，則
+\[
+Q'=PXW_Q=PQ,\quad K'=PK,\quad V'=PV,\quad Q'K'^{\mathsf T}=PQK^{\mathsf T}P^{\mathsf T}
+\]
+分數表的列和欄被同樣地重新排列。softmax 是一列一列各自做的，所以 $\mathrm{softmax}(PSP^{\mathsf T})=P\,\mathrm{softmax}(S)\,P^{\mathsf T}$（每列裡面只是換了順序，數值不變；列與列之間也只是換位置）。於是
+\[
+\mathrm{Attention}(PX)=P\,\mathrm{softmax}(S)\,P^{\mathsf T}PV=P\,\mathrm{softmax}(S)\,V=P\,\mathrm{Attention}(X)
+\]
+輸出只是跟著輸入換位置，每個字算出來的向量本身一模一樣。這叫\textbf{排列等變性}（equivariance：輸入怎麼換，輸出就跟著怎麼換）。如果再把所有位置的輸出取平均，連「跟著換」都看不出來，結果完全不變，這叫\textbf{排列不變性}（invariance）。
+
+加上因果遮罩之後，位置 $t$ 能看到 $t+1$ 個字，不同位置看到的數量不同，模型就能間接推出順序。研究發現（Haviv 等, 2022），decoder-only 模型光靠因果遮罩就能學到不少位置資訊；但明確的位置編碼效果更穩定、處理長文字的行為也更好控制，所以實務上幾乎所有語言模型都會\textbf{明確地}告訴模型位置。
+\end{derivbox}
+
+告訴模型位置的方法很多：
+\begin{itemize}
+  \item \textbf{學一張位置表}（GPT-1、GPT-2，本課 lab 的做法）：再開一個 \code{nn.Embedding(最大長度, C)}，第 $t$ 個位置查出一個向量，加到第 $t$ 個字的向量上。
+  \item \textbf{固定的正弦函數}（原始 Transformer）：用不同頻率的 sin、cos 產生位置向量，不用學。
+  \item \textbf{RoPE}（MiniMind、LLaMA、Qwen）：不加在輸入上，而是把 $q$、$k$ 依位置旋轉一個角度。
+\end{itemize}
+各有什麼優缺點、為什麼現代模型選 RoPE，是第 7 課的主題。
+
+\section{多頭注意力：好幾雙眼睛同時看}
+
+\textbf{一句話}：一組 $W_Q,W_K,W_V$ 只能形成一種「看法」；多開幾組，讓模型同時從好幾個角度看前文。這叫多頭注意力（Multi-Head Attention，簡寫 MHA）。
+
+讀「小明把書還給了圖書館，因為他」這句話，要猜下一個字，你可能同時在想：「他」指誰？（找人名）前面發生了什麼動作？（找動詞）這句話的語氣？一組 attention 對每個位置只算出\textbf{一組}權重，很難同時照顧這麼多種關係。用數字想像：「他」同時需要「小明」（是誰）和「還」（做了什麼）。只有一個頭時，權重只能妥協，例如「小明」0.5、「還」0.5，加權平均後兩種資訊都只拿到一半，還混在一起。有兩個頭時，頭 1 給「小明」0.95，頭 2 給「還」0.95，兩份結果接起來，兩種資訊都完整保留。原論文的說法也是這個意思：單一個頭的加權平均會把不同的資訊糊在一起。
+
+做法：開 $H$ 組小的 $W_Q^{(h)},W_K^{(h)},W_V^{(h)}$，每組把 $C$ 維投影到 $d_h=C/H$ 維，各自做 attention，最後接起來再經過一個輸出矩陣 $W_O$（$C\times C$）：
+\[
+\mathrm{head}_h=\mathrm{Attention}\big(XW_Q^{(h)},XW_K^{(h)},XW_V^{(h)}\big),\qquad
+\mathrm{MHA}(X)=\big[\mathrm{head}_1;\dots;\mathrm{head}_H\big]\,W_O
+\]
+$[\ ;\ ]$ 代表把向量頭尾接起來：$H$ 個 $d_h$ 維接成 $H\cdot d_h=C$ 維。
+
+\textbf{成本幾乎不變。}這是多頭最漂亮的地方：
+\begin{itemize}
+  \item 參數：$H$ 組 $C\times d_h$ 的 $W_Q^{(h)}$ 合起來就是一個 $C\times C$。$W_Q,W_K,W_V,W_O$ 共 $4C^2$，跟單頭（$d=C$）一樣。
+  \item 運算：每個頭的分數表是 $T^2d_h$，$H$ 個頭共 $T^2 d_h H=T^2C$，也跟單頭一樣。
+\end{itemize}
+同樣的成本，從一種看法變成 $H$ 種看法。原論文用 $C=512$、$H=8$、$d_h=64$；MiniMind 用 $C=768$、$H=8$、$d_h=96$。
+
+\textbf{$W_O$ 的另一種看法。}把 $W_O$（$C\times C$）一列一列分組：第 $1$ 到 $d_h$ 列是 $W_O^{(1)}$，第 $d_h+1$ 到 $2d_h$ 列是 $W_O^{(2)}$……共 $H$ 塊，每塊 $d_h\times C$。（MiniMind 就是第 1–96 列、第 97–192 列……）分塊矩陣乘法告訴我們：
+\[
+\big[\mathrm{head}_1;\dots;\mathrm{head}_H\big]W_O=\sum_{h=1}^{H}\mathrm{head}_h\,W_O^{(h)}
+\]
+也就是：每個頭各自算出一個 $C$ 維的「修正量」，全部加起來。這個觀點在下一節的殘差連接裡會很自然。
+
+\textbf{各頭學到什麼？}沒有人指定，是訓練出來的。研究者拆開訓練好的模型，確實觀察到一些有特定分工的頭，例如有的頭幾乎總是看「前一個字」，有的頭會去找「前面出現過的相同片段的下一個字」（Olsson 等, 2022 稱為 induction head）。但也有很多頭的行為說不清楚。
+
+\textbf{實作上不用真的開 $H$ 組矩陣。}開一個大的 $W_Q$（$C\times C$），算出 $Q$ 之後把最後一維切成 $H$ 段就好，數學上完全等價。以 MiniMind 為例，batch $B=2$、長度 $T=5$：
+\[
+\underbrace{(2,5,768)}_{Q}\xrightarrow{\ \code{view}\ }(2,5,8,96)\xrightarrow{\ \code{transpose(1,2)}\ }\underbrace{(2,8,5,96)}_{\text{8 個頭變成一個批次維}}
+\]
+之後 $QK^{\mathsf T}$ 得到 $(2,8,5,5)$：2 句話、每句 8 個頭、每個頭一張 $5\times5$ 的分數表，一次矩陣乘法全部算完。（第 1 課第 6 題練過這種 shape 操作。）
+
+\section{把 attention 包成一個 block}
+
+Attention 負責讓字與字之間\textbf{交換資訊}。但一個完整的 Transformer 層還需要：讓每個字\textbf{自己消化}資訊的部件（FFN），以及讓幾十層能穩定疊起來的兩個結構（殘差、正規化）。
+
+\subsection{前饋網路（FFN）：每個字自己想一想}
+\textbf{一句話}：attention 像開會，大家交換意見；FFN 像散會後每個人回座位，自己把聽到的東西消化一下。
+
+FFN 對\textbf{每個位置分別}套用同一個兩層的小網路，位置之間完全不互動：
+\[
+\mathrm{FFN}(x)=\phi(xW_1)\,W_2,\qquad W_1:\ C\times 4C,\quad W_2:\ 4C\times C
+\]
+先把 $C$ 維展開成 $4C$ 維，經過一個非線性函數 $\phi$，再壓回 $C$ 維。原論文 $C=512$、中間層 2048（正好 4 倍），$\phi$ 用 ReLU（$\max(0,z)$）。
+
+\textbf{為什麼一定要有非線性的 $\phi$？}如果沒有，$xW_1W_2$ 就只是乘上一個矩陣 $W_1W_2$，兩層等於一層。Attention 雖然透過 softmax 對輸入是非線性的，但它做的事只是「把各位置的 $v$ 加權混合」；每個位置自己的特徵要做複雜的轉換，仍然需要 FFN 裡的非線性。線性運算疊幾百層，也只能表達線性函數。$\phi$ 讓模型能表達複雜的關係（第 3 課講過：線性疊線性還是線性，沒有激活函數的 MLP 學不會非線性的資料）。
+
+\textbf{FFN 的參數是大宗。}$W_1$、$W_2$ 共 $2\times C\times4C=8C^2$，是 attention（$4C^2$）的兩倍。
+
+\textbf{FFN 在做什麼？}Geva 等人（2021）提出一個好懂的解讀：把 FFN 看成一個\textbf{鍵值記憶體}，跟 3.3 節的 CAM 類比很像。$W_1$ 的每一欄是一個 key（tag）：輸入向量跟它的內積越大，$\phi$ 之後的值越大，代表「命中」；$W_2$ 的對應那一列是 value（data）：命中多少，就把多少這份內容加到輸出。跟 attention 不同的是：key 和 value 不是從句子裡的字算出來的，而是訓練學好、固定存在參數裡的；比對完也不做 softmax。
+
+他們在訓練好的模型裡找到一些 key 對應很具體的模式（例如「前文以某個特定詞結尾」）。大致上，attention 負責「從別的字拿資訊」，FFN 負責「調用模型自己記住的知識」。
+
+\textbf{SwiGLU：加一道閘門。}現代 LLM（LLaMA、Qwen、MiniMind）多半把 FFN 換成 SwiGLU（Shazeer, 2020；第 3 課讀過它的程式碼）：
+\[
+\mathrm{FFN}_{\text{SwiGLU}}(x)=\Big(\mathrm{SiLU}(xW_{\text{gate}})\odot xW_{\text{up}}\Big)W_{\text{down}},\qquad \mathrm{SiLU}(z)=z\cdot\sigma(z)=\frac{z}{1+e^{-z}}
+\]
+$\sigma$ 是第 3 課的 sigmoid 函數，值在 0 到 1 之間。
+$\odot$ 是逐元素相乘。它有兩條平行的路：\code{up} 路算出「內容」，\code{gate} 路經過 SiLU 算出「每個元素要放大或關掉多少」，兩者逐元素相乘。SiLU 的形狀像一個平滑的 ReLU：$\mathrm{SiLU}(-2)\approx-0.24$、$\mathrm{SiLU}(0)=0$、$\mathrm{SiLU}(2)\approx1.76$。當 gate 路的值是很負的數時，SiLU 輸出接近 0，那個元素就被「關掉」；值是正的時，大致乘上那個值（它沒有上限，不是單純的 0/1 開關，而是「關掉、或放大若干倍」）。
+
+這種「一路乘以另一路」的設計叫 GLU（gated linear unit，Dauphin 等 2017）。Shazeer 比較了多種 GLU 變體，發現它們在 T5 式的預訓練與後續的語言理解測驗上都比 ReLU 版本好一些，SwiGLU 是其中之一。有趣的是，他在論文結尾坦白說自己\textbf{沒辦法解釋}為什麼這些結構比較好——這在深度學習裡很常見：很多設計是實驗出來的，理論解釋往往落後。
+
+\begin{derivbox}[SwiGLU 的中間維度為什麼常是 $\tfrac83C$]
+原本的 FFN 有 2 個矩陣，參數 $2\times C\times 4C=8C^2$。SwiGLU 有 3 個矩陣（gate、up、down），如果中間維度是 $m$，參數是 $3Cm$。想讓兩者參數一樣多：
+\[
+3Cm=8C^2\quad\Rightarrow\quad m=\tfrac{8}{3}C\approx2.67C
+\]
+這就是 Shazeer 論文與 LLaMA 的選擇（LLaMA 再取整到 256 的倍數）。MiniMind 的公式是 $m=\lceil C\pi/64\rceil\times64$（第 26 行），$C=768$ 時 $m=38\times64=2432\approx3.17C$，比 $\tfrac83C$ 稍大。這裡的 $\pi$ 只是作者選的係數，沒有特別的數學意義；取 64 的倍數是為了讓 GPU 算得快。
+\end{derivbox}
+
+\subsection{殘差連接：只寫修改意見，不重抄全文}
+\textbf{一句話}：每一層不是把輸入\textbf{換掉}，而是在輸入上\textbf{加}一點修正量。
+
+\[
+x\leftarrow x+\mathrm{Sublayer}(x)
+\]
+Sublayer（子層）指的是 attention 或 FFN。比喻：老師改作文時，不會把你的作文整篇重寫，而是在旁邊寫修改意見；下一位老師看的是「原文＋前面所有的修改意見」，再加上自己的意見。
+
+\begin{histbox}[ResNet 與「越深越差」的怪現象（He 等, 2016）]
+2015 年以前，大家發現一個奇怪的現象：網路疊得太深，\textbf{連訓練資料上的錯誤率都變高}。在 CIFAR-10（一個小型的影像分類資料集）上，56 層的普通網路，訓練誤差比 20 層的還高。這不是過擬合（過擬合是訓練好、測試差），而是深網路根本訓練不好。照理說，56 層至少可以學成「前 20 層照做、後 36 層什麼都不做（恆等函數）」，不會比 20 層差；但實際上，用一堆非線性層去湊出「什麼都不做」，竟然很難學。
+
+何愷明等人的解法很簡單：每兩三層加一條「捷徑」，把輸入直接加到輸出上，即 $y=x+F(x)$。這樣，「什麼都不做」只需要 $F=0$，非常容易學。有了殘差連接，他們訓練出 152 層的網路，贏得 2015 年 ImageNet（大型影像分類資料集）比賽。Transformer 的每個子層都採用了這個設計。
+\end{histbox}
+
+\begin{derivbox}[殘差為什麼讓深層網路好訓練]
+\textbf{(1) 梯度多了一條直通的路。}設 $y=x+F(x)$，對 $x$ 微分：
+\[
+\frac{\partial y}{\partial x}=I+\frac{\partial F}{\partial x}
+\]
+$I$ 是單位矩陣。梯度往回傳時，就算 $\partial F/\partial x$ 很小，至少還有 $I$ 這一份原封不動地傳回去。
+
+對照 RNN 那個推導：$L$ 層普通網路的梯度是 $L$ 個 Jacobian 相乘，容易消失。有殘差時是 $L$ 個 $(I+J_\ell)$ 相乘（$J_\ell$ 是第 $\ell$ 層 $F$ 的 Jacobian）。兩層的例子：$(I+J_1)(I+J_2)=I+J_1+J_2+J_1J_2$；$L$ 層展開有 $2^L$ 項，其中一定有 $I\cdot I\cdots I=I$ 這一項，也就是一條從最後一層直通第一層、完全不衰減的路徑。
+
+\textbf{(2) 把整個網路展開來看。}每一層都是 $x_\ell=x_{\ell-1}+F_\ell(x_{\ell-1})$，一路代進去：
+\[
+x_L=x_0+F_1(x_0)+F_2(x_1)+\cdots+F_L(x_{L-1})=x_0+\sum_{\ell=1}^{L}F_\ell(x_{\ell-1})
+\]
+最後的輸出 = 原始的字向量 + 每一層各自貢獻的修正量。這條從第一層貫穿到最後一層、不斷被加上修正量的向量，常被稱為 \textbf{residual stream}（殘差主幹）。
+\end{derivbox}
+
+\subsection{正規化：自動調音量}
+\textbf{一句話}：每個子層開始做事之前，先把輸入向量的「大小」調到一個固定的範圍。
+
+在殘差主幹上，修正量一層一層加上去，向量的數值可能越來越大，而且每一層的大小都不一樣。如果送進子層的數字忽大忽小，子層很難學。就像唱歌的人有時大聲有時小聲，混音器前面要先過一個自動音量控制，後面的效果器才好處理。
+
+\textbf{LayerNorm}（Ba、Kiros、Hinton, 2016）：對\textbf{每一個字}的 $C$ 維向量，自己減掉自己的平均、除以自己的標準差，再乘上可學習的 $\gamma$、加上可學習的 $\beta$：
+\[
+\mathrm{LN}(x)=\gamma\odot\frac{x-\mu}{\sqrt{\sigma^2+\epsilon}}+\beta,\qquad \mu=\frac1C\sum_{i}x_i,\quad \sigma^2=\frac1C\sum_{i}(x_i-\mu)^2
+\]
+$\epsilon$ 是一個很小的數（例如 $10^{-6}$），避免除以 0。
+
+\textbf{RMSNorm}（Zhang \& Sennrich, 2019）：更簡單，不減平均、也沒有 $\beta$，只除以「均方根」：
+\[
+\mathrm{RMSNorm}(x)=\gamma\odot\frac{x}{\mathrm{RMS}(x)},\qquad \mathrm{RMS}(x)=\sqrt{\frac1C\sum_{i}x_i^2+\epsilon}
+\]
+手算：$x=(1,2,3,4)$，$\frac14(1+4+9+16)=7.5$，$\mathrm{RMS}=\sqrt{7.5}\approx2.74$，所以 $\mathrm{RMSNorm}(x)\approx(0.37,\ 0.73,\ 1.10,\ 1.46)$（$\gamma$ 取全 1）。處理後向量的均方根變成 1；方向不變，只有長度被調整。
+
+對照 LayerNorm：同樣的 $x=(1,2,3,4)$，$\mu=2.5$、$\sigma^2=\frac14(2.25+0.25+0.25+2.25)=1.25$，得 $\mathrm{LN}(x)\approx(-1.34,\ -0.45,\ 0.45,\ 1.34)$（$\gamma=1$、$\beta=0$）。LayerNorm 先把平均移到 0，所以結果有正有負；RMSNorm 不動平均，只縮放。
+
+作者的論點是：LayerNorm 有效，主要靠的是「把尺度調整好」，減平均那一步不是必要的。拿掉它可以少算一些東西，實驗上效果相當。LLaMA、Qwen、MiniMind 都用 RMSNorm。（你在第 1 課 lab 第 8 題手寫過它。）
+
+\textbf{為什麼不用影像模型常見的 BatchNorm？}BatchNorm 是把同一批裡\textbf{很多個樣本}的同一個特徵拿來算平均和標準差。語言模型的句子長短不一，生成時又常常一次只處理一句，用「同一批其他句子」來正規化不太合理。LayerNorm／RMSNorm 只用\textbf{這個字自己}的數字，沒有這個問題。
+
+\subsection{Norm 放哪裡：Post-Norm 與 Pre-Norm}
+正規化可以放在殘差相加之後，也可以放在子層之前：
+\[
+\text{Post-Norm（原始 Transformer）：}\ x\leftarrow\mathrm{Norm}\big(x+\mathrm{Sublayer}(x)\big)
+\]
+\[
+\text{Pre-Norm（GPT-2 之後的主流）：}\ x\leftarrow x+\mathrm{Sublayer}\big(\mathrm{Norm}(x)\big)
+\]
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,
+  b/.style={draw,rounded corners=2pt,minimum width=2.4cm,minimum height=6mm,align=center},
+  pl/.style={circle,draw,inner sep=0.5pt},node distance=4mm]
+  % Post-Norm
+  \node (in1) {$x$};
+  \node[b,fill=icbg,above=of in1] (s1) {Sublayer};
+  \node[pl,above=of s1] (p1) {$+$};
+  \node[b,fill=warnbg,above=of p1] (n1) {Norm};
+  \node[above=of n1] (o1) {輸出};
+  \draw[-{Stealth}] (in1) -- (s1); \draw[-{Stealth}] (s1) -- (p1); \draw[-{Stealth}] (p1) -- (n1); \draw[-{Stealth}] (n1) -- (o1);
+  \draw[-{Stealth},thick,accent] ($(in1.north)!0.5!(s1.south)$) -- ++(-1.7,0) |- (p1.west);
+  \node[below=1mm of in1,font=\sffamily\bfseries] (t1) {Post-Norm};
+  \node[below=0mm of t1,font=\footnotesize,text=warnfr] {主幹每層都被 Norm 擋住};
+  % Pre-Norm
+  \begin{scope}[xshift=6.5cm]
+  \node (in2) {$x$};
+  \node[b,fill=warnbg,above=of in2] (n2) {Norm};
+  \node[b,fill=icbg,above=of n2] (s2) {Sublayer};
+  \node[pl,above=of s2] (p2) {$+$};
+  \node[above=of p2] (o2) {輸出};
+  \draw[-{Stealth}] (in2) -- (n2); \draw[-{Stealth}] (n2) -- (s2); \draw[-{Stealth}] (s2) -- (p2); \draw[-{Stealth}] (p2) -- (o2);
+  \draw[-{Stealth},thick,accent] ($(in2.north)!0.5!(n2.south)$) -- ++(-1.7,0) |- (p2.west);
+  \node[below=1mm of in2,font=\sffamily\bfseries] (t2) {Pre-Norm};
+  \node[below=0mm of t2,font=\footnotesize,text=accent] {主幹一路只有加法};
+  \end{scope}
+\end{tikzpicture}
+\end{center}
+
+差別在殘差主幹上（圖中粗線）：Post-Norm 每一層都把主幹拿去正規化，主幹不再是單純的「加法」，殘差推導裡那條直通的 $I$ 被每一層的 Norm 打斷了。Pre-Norm 只把\textbf{送進子層的那一份}拿去正規化，主幹本身維持純加法。
+
+Xiong 等人（2020）分析指出：Post-Norm 在剛初始化時，靠近輸出那幾層的梯度特別大。梯度大，同樣的學習率就會讓參數一步跨太遠，訓練容易壞掉，所以學習率必須從很小慢慢升上去（warmup，第 2 課）；Pre-Norm 的梯度比較平穩。GPT-2 改用 Pre-Norm，之後的大型語言模型幾乎都跟進。
+
+\textbf{Pre-Norm 要多一個最後的 Norm。}因為主幹從頭到尾沒被正規化過，加了幾十層修正量之後尺度可能很大，所以在最後一層之後、輸出頭之前，要再補一個 Norm。GPT-2 論文寫了這兩個改動：把 LayerNorm 移到每個子層的輸入，並在最後的 self-attention block 之後再加一個 LayerNorm（實作上就是所有 block 之後、輸出頭之前）。
+
+\begin{icbox}[殘差 + Pre-Norm ≈ 主幹匯流排 + 每級前的 AGC]
+把殘差主幹想成一條匯流排：每一級從匯流排讀一份資料，先過 AGC（RMSNorm）把準位拉到固定範圍再處理，算出的修正量加回匯流排。匯流排本身從不被任何一級覆寫，所以訊號（以及反向的梯度）永遠有一條暢通的路。
+\end{icbox}
+
+\subsection{一個完整的 block}
+四個零件組起來：
+\[
+\begin{aligned}
+x &\leftarrow x+\mathrm{MHA}\big(\mathrm{Norm}_1(x)\big)\qquad\text{（開會：跟其他字交換資訊）}\\
+x &\leftarrow x+\mathrm{FFN}\big(\mathrm{Norm}_2(x)\big)\qquad\text{（回座位：自己消化）}
+\end{aligned}
+\]
+輸入和輸出都是 $T\times C$，形狀不變，所以可以一層一層疊上去。
+
+\section{從 block 到完整的 GPT}
+
+\begin{center}
+\begin{tikzpicture}[font=\small\sffamily,
+  blk/.style={draw,rounded corners=2pt,minimum width=4.6cm,minimum height=7mm,align=center},
+  shp/.style={font=\footnotesize\ttfamily,text=gray,anchor=west},
+  node distance=4.5mm]
+  \node[blk,fill=gray!10] (in) {token 編號 \code{idx}};
+  \node[blk,fill=accent!15,above=of in] (emb) {Token Embedding（＋位置資訊）};
+  \node[blk,fill=icbg,above=8mm of emb] (n1) {Norm};
+  \node[blk,fill=icbg,above=of n1] (att) {因果多頭注意力};
+  \node[circle,draw,inner sep=1pt,above=of att] (p1) {$+$};
+  \node[blk,fill=mmbg,above=of p1] (n2) {Norm};
+  \node[blk,fill=mmbg,above=of n2] (ffn) {FFN};
+  \node[circle,draw,inner sep=1pt,above=of ffn] (p2) {$+$};
+  \node[blk,fill=accent!15,above=8mm of p2] (nf) {最後的 Norm};
+  \node[blk,fill=accent!15,above=of nf] (head) {lm\_head：Linear($C$ → $V$)};
+  \node[blk,fill=gray!10,above=of head] (out) {logits → softmax → 下一個字的機率};
+  \draw[-{Stealth}] (in) -- (emb); \draw[-{Stealth}] (emb) -- (n1);
+  \draw[-{Stealth}] (n1) -- (att); \draw[-{Stealth}] (att) -- (p1);
+  \draw[-{Stealth}] (p1) -- (n2); \draw[-{Stealth}] (n2) -- (ffn); \draw[-{Stealth}] (ffn) -- (p2);
+  \draw[-{Stealth}] (p2) -- (nf); \draw[-{Stealth}] (nf) -- (head); \draw[-{Stealth}] (head) -- (out);
+  \coordinate (r0) at ($(emb.north)!0.5!(n1.south)$);
+  \draw[-{Stealth},thick,accent] (r0) -- ++(-2.9,0) |- (p1.west);
+  \coordinate (r1) at ($(p1.north)!0.5!(n2.south)$);
+  \draw[-{Stealth},thick,accent] (r1) -- ++(-2.9,0) |- (p2.west);
+  \node[draw,dashed,rounded corners,inner sep=6pt,fit=(n1)(p2)(r0)] (bx) {};
+  \node[anchor=west,font=\small\sffamily\bfseries] at (bx.east) {× $L$ 層};
+  \node[shp] at ($(in.east)+(0.2,0)$) {(B, T)};
+  \node[shp] at ($(emb.east)+(0.2,0)$) {(B, T, C)};
+  \node[shp] at ($(head.east)+(0.2,0)$) {(B, T, V)};
+  \node[anchor=east,text=accent,font=\footnotesize\sffamily] at ($(r0)+(-2.95,0.9)$) {殘差};
+\end{tikzpicture}
+\end{center}
+
+\subsection{頭和尾}
+\begin{itemize}
+  \item \textbf{進來}：每個字的編號查 embedding 表，變成 $C$ 維向量（第 4 課），再加上位置資訊。
+  \item \textbf{中間}：$L$ 個 block 依序處理。每個 block 輸入輸出都是 $(B,T,C)$。
+  \item \textbf{出去}：最後的 Norm 之後，\code{lm\_head}（一個 $C\to V$ 的線性層）對每個位置算出 $V$ 個分數（logits），softmax 之後就是「下一個字」的機率分布。
+\end{itemize}
+
+\textbf{權重共享}（Press \& Wolf, 2017）。embedding 表是 $V\times C$：每個字一個向量。\code{lm\_head} 的權重也是 $V\times C$：每個字一個向量，拿來跟最後一層 Norm 輸出的那個 $C$ 維向量做內積，內積越大，那個字的分數越高。這兩件事是一體兩面——「把字變成向量」和「看向量像哪個字」——所以可以\textbf{共用同一張表}。好處是省下 $V\times C$ 個參數。MiniMind 的 $V=6400$、$C=768$，共享省下 491 萬參數，約占總參數的 7.7\%，對小模型很划算。
+
+\begin{histbox}[GPT 系列的演進]
+\textbf{GPT-1}（Radford 等, 2018）：12 層 decoder-only Transformer，$C=768$、12 個頭、FFN 3072，學習的位置表，最長 512 個 token，約 1.17 億參數。在 7000 多本書（BooksCorpus）上先做「猜下一個字」的預訓練，再針對各種任務微調。重點是證明了「先在大量文字上預訓練」非常有用。
+
+\textbf{GPT-2}（2019）：最大 15 億參數（48 層、$C=1600$），在從網路收集的 40GB 文字（WebText）上訓練，最長 1024 個 token。架構上改成 Pre-Norm 並加上最後的 LayerNorm，另外把殘差路徑上那些層的初始權重縮小 $1/\sqrt{N}$ 倍（$N$ 是殘差層數）。它展示了不用微調、直接用文字下指令（zero-shot）也能做不少任務。
+
+\textbf{GPT-3}（2020）：1750 億參數（96 層、$C=12288$、96 個頭），最長 2048 個 token。在提示裡放幾個範例，模型就能照著做（in-context learning / few-shot），不用更新任何參數。
+
+三代的核心架構幾乎一樣，主要差別是\textbf{規模}：更多層、更寬、更多資料。這個「放大就變強」的規律，第 10 課講 scaling law 時會再談。
+\end{histbox}
+
+\subsection{參數量：一個 Transformer 有多大}
+
+\begin{derivbox}[標準 Transformer 的參數量 $\approx 12LC^2$]
+只算矩陣（偏移項和 Norm 的參數很少，忽略）。一個 block：
+\begin{itemize}
+  \item Attention：$W_Q,W_K,W_V,W_O$ 各是 $C\times C$，共 $4C^2$。
+  \item FFN（$4C$ 展開）：$W_1$ 是 $C\times4C$、$W_2$ 是 $4C\times C$，共 $8C^2$。
+\end{itemize}
+所以一層是 $12C^2$，$L$ 層是 $12LC^2$，再加上 embedding 的 $VC$。
+
+驗算 GPT-3：$L=96$、$C=12288$，$12\times96\times12288^2\approx1.74\times10^{11}$，加上 embedding（$V\approx5\text{萬}$，約 $6\times10^8$），和官方的 1750 億幾乎一樣。
+\end{derivbox}
+
+MiniMind 跟標準版有幾處不同：FFN 用 SwiGLU；K、V 只有 4 個頭，每兩個 Q 頭共用一組 K、V（GQA，第 8 課），所以 $W_K$、$W_V$ 只有一半大；另外 $q$、$k$ 各再過一個 96 維的小 RMSNorm（QK-Norm，第 8 課）。細節先不管，只看參數怎麼數：
+\begin{center}\small
+\begin{tabular}{lr}
+\toprule
+零件 & 參數量 \\
+\midrule
+$W_Q$（$768\times768$）、$W_O$（$768\times768$） & $2\times589{,}824$ \\
+$W_K$、$W_V$（各 $768\times384$，4 個頭 × 96 維） & $2\times294{,}912$ \\
+SwiGLU（3 個 $768\times2432$） & $5{,}603{,}328$ \\
+兩個 RMSNorm（各 768）＋ QK-Norm（各 96） & $1{,}728$ \\
+\midrule
+一層合計 & $7{,}374{,}528$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+8 層是 58,996,224，加上共享的 embedding 4,915,200 和最後的 Norm 768，總共 \textbf{63,912,192}——和第 3 課 lab 第 2 題用程式數出來的一樣。
+
+\subsection{運算量：算一個字要多少次運算}
+矩陣乘法 $y=xW$ 裡，$W$ 的每個數字對每個輸入向量都要做\textbf{一次乘法、一次加法}，算 2 次浮點運算（FLOPs）。模型大部分參數都在矩陣裡，所以：
+\[
+\text{forward 每個 token}\approx2N\ \text{FLOPs}\qquad(N=\text{參數量})
+\]
+訓練還要算 backward。backward 對每個矩陣乘法要算兩種梯度：對輸入的梯度（繼續往前一層傳）、對權重的梯度（拿來更新參數），每一種都是一次跟 forward 一樣大的矩陣乘法，所以 backward 約是 forward 的 2 倍，訓練每個 token 約 $2N+4N=6N$ FLOPs（第 10 課估算訓練成本會用到）。
+
+這個估計沒算到 attention 分數表那部分：$QK^{\mathsf T}$ 和「權重表 $\times V$」這兩個矩陣乘法，兩邊都是從輸入算出來的 $Q$、$K$、$V$，不是參數矩陣，所以「每個參數 2 FLOPs」沒數到它們。一個新的 query 要跟 $T$ 個 key 各做一次 $C$ 維內積（所有頭加起來），再對 $T$ 個 value 做加權和，共約 $2TC$ 次乘加，也就是 $4TC$ FLOPs；整句 $T$ 個位置就是 $4T^2C$。
+
+\textbf{算一個例子：MiniMind 處理一個 token。}
+\begin{itemize}
+  \item 參數部分：$2N\approx2\times6.39\times10^7\approx1.28\times10^8$ FLOPs，約 1.28 億次。
+  \item attention 分數部分（$T=340$）：每層 $4TC=4\times340\times768\approx1.04\times10^6$，8 層約 $8.4\times10^6$，大約是參數部分的 6.5\%（因果遮罩下平均只看一半的字，實際更少）。
+  \item 訓練時每個 token 約 $6N\approx3.8\times10^8$ FLOPs。一張每秒 $10^{14}$ FLOPs 等級的 GPU，理論上每秒可以訓練約 26 萬個 token（實際效率通常只有一半左右）。
+\end{itemize}
+句子短的時候 attention 分數部分可以忽略；句子很長時，它跟 $T$ 成正比地變大，就不能忽略了（第 8 課）。
+
+\section{訓練與生成}
+\textbf{訓練}：拿一大段文字切成長度 $T$ 的片段。輸入是整段，目標是「往後錯開一格」的同一段：輸入「我 愛 吃 蘋」，目標「愛 吃 蘋 果」。一次 forward 得到 $T$ 個位置的機率分布，在每個位置取「正確答案的機率」的 $-\log$，平均起來就是 loss，然後走第 3 課的五步驟。
+
+\textbf{生成}：給一段開頭，送進模型，只取\textbf{最後一個位置}的機率分布，從中選一個字（選最大的，或依機率抽樣），接到後面，再送進模型……一直重複到產生結束符號或達到長度上限。每產生一個字都要跑一次模型，這就是為什麼生成比訓練慢。第 6 課會講怎麼用 KV cache 加速，以及各種選字的策略。
+
+\section{原始 Transformer 與現代 LLM}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+ & 原始 Transformer（2017） & MiniMind／LLaMA／Qwen \\
+\midrule
+架構 & 編碼器 + 解碼器（翻譯） & 只有解碼器 \\
+位置資訊 & 固定正弦函數，加在輸入上 & RoPE，旋轉 $q$、$k$（第 7 課） \\
+正規化 & LayerNorm、Post-Norm & RMSNorm、Pre-Norm，另加最後的 Norm \\
+FFN & ReLU，中間層 $4C$ & SwiGLU，中間層多在 $2.7C$–$3.5C$（也有更大的，如 Qwen2.5 約 $5.3C$） \\
+注意力 & 標準多頭 & 較新的模型多用 GQA（第 8 課），LLaMA-2-70B 起普及；Qwen3 與 MiniMind 另有 QK-Norm \\
+偏移項 & 有 & 線性層多半不用（MiniMind 完全不用；Qwen2.5 的 QKV 投影仍有） \\
+FFN 的擴充 & — & 可換成 MoE（第 9 課） \\
+\bottomrule
+\end{tabularx}
+\end{center}
+核心的「attention + FFN + 殘差 + Norm」從 2017 年以來沒變，改的都是零件。
+
+\section{對照 MiniMind 程式碼}
+
+這一節把前面每一條公式，對應到 \code{model/model\_minimind.py} 的具體行號，並說明程式碼\textbf{怎麼}實現那條公式。先看總表，再逐段讀。
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的公式／概念 & 行號 & 程式碼怎麼做 \\
+\midrule
+字 → 向量（embedding） & 206、219 & \code{nn.Embedding(6400, 768)} 查表 \\
+$Q=XW_Q$、$K=XW_K$、$V=XW_V$ & 100–102、113 & 三個不帶偏移的 \code{nn.Linear} \\
+切成多頭 & 114–116、124 & \code{view} 成 \code{(B,T,H,d\_h)}，\code{transpose} 成 \code{(B,H,T,d\_h)} \\
+$QK^{\mathsf T}/\sqrt{d}$ & 128 & \code{xq @ xk.transpose(-2,-1) / sqrt(head\_dim)} \\
+因果遮罩 $M$ & 129 & 上三角 $-\infty$ 矩陣加到分數上 \\
+$\mathrm{softmax}(\cdot)\,V$ & 131 & \code{F.softmax(scores, dim=-1) @ xv} \\
+同一條公式的快速版 & 125–126 & \code{F.scaled\_dot\_product\_attention} \\
+接回各頭、乘 $W_O$ & 132–133 & \code{transpose} + \code{reshape} + \code{o\_proj} \\
+RMSNorm & 50–60 & 第 1 課逐行讀過 \\
+Pre-Norm + 殘差 & 191–199 & block 的兩條公式 \\
+SwiGLU & 136–146、26 & gate／up／down，中間維度 2432 \\
+疊 $L$ 層 & 208、226–234 & \code{nn.ModuleList} + for 迴圈 \\
+最後的 Norm & 209、235 & \\
+\code{lm\_head} 與權重共享 & 246–247 & 同一個 \code{Parameter} \\
+loss：每個位置猜下一個字 & 256–257 & logits 與 labels 錯開一格算交叉熵 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Q、K、V 與多頭（第 100–116、124 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=100]{python}
+        self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(config.hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(config.hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=False)
+\end{minted}
+\begin{itemize}
+  \item 這四行就是 $W_Q,W_K,W_V,W_O$。\code{q\_proj} 是 $768\to8\times96=768$；\code{k\_proj}、\code{v\_proj} 是 $768\to4\times96=384$，因為 MiniMind 的 K、V 只有 4 個頭（GQA，第 8 課）。如果是本課的標準多頭，這三個會一樣大。
+  \item \code{bias=False}：不加偏移項，對應上一節表格的「偏移項：不用」。
+  \item 注意 \code{nn.Linear} 算的是 $xW^{\mathsf T}$，權重存成 \code{(輸出, 輸入)} 的形狀（第 3 課）。數學上就是本課的 $xW_Q$，只是 $W_Q$ 以轉置的形式存放。
+\end{itemize}
+
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=112]{python}
+        bsz, seq_len, _ = x.shape
+        xq, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        xq = xq.view(bsz, seq_len, self.n_local_heads, self.head_dim)
+        xk = xk.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
+        xv = xv.view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
+\end{minted}
+\begin{itemize}
+  \item 第 113 行：$Q=XW_Q$、$K=XW_K$、$V=XW_V$，而且是\textbf{整句話所有位置一次算}（\code{x} 的形狀是 \code{(B,T,768)}）——3.5 節說的「一次算完」就在這裡。
+  \item 第 114–116 行：\code{view} 把最後一維 768 切成 $8\times96$（K、V 是 $4\times96$）。這就是第 4 節說的「開一個大的 $W_Q$，再把結果切成 $H$ 段」，跟開 8 個小矩陣在數學上完全等價。
+  \item 第 117–119 行（QK-Norm 和 RoPE）是第 7、8 課的內容，第 120–123 行是 KV cache（第 6 課），這裡先跳過。
+  \item 第 124 行的 \code{transpose(1, 2)} 把形狀從 \code{(B,T,H,d\_h)} 變成 \code{(B,H,T,d\_h)}，讓「頭」成為批次維；\code{repeat\_kv} 把 4 個 KV 頭複製成 8 個，好跟 8 個 Q 頭配對（第 8 課）。
+\end{itemize}
+
+\subsection{Attention 公式本身（第 125–131 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=128]{python}
+            scores = (xq @ xk.transpose(-2, -1)).float() / math.sqrt(self.head_dim)
+            if self.is_causal: scores[:, :, :, -seq_len:] += torch.full((seq_len, seq_len), float("-inf"), device=scores.device).triu(1)
+            if attention_mask is not None: scores += (1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)) * -1e9
+            output = self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv
+\end{minted}
+逐一對照 $\mathrm{softmax}\big(QK^{\mathsf T}/\sqrt d+M\big)V$：
+\begin{itemize}
+  \item \textbf{$QK^{\mathsf T}$}：第 128 行的 \code{xq @ xk.transpose(-2, -1)}。\code{transpose(-2,-1)} 交換最後兩維，把 \code{(B,H,T,d\_h)} 變成 \code{(B,H,d\_h,T)}，就是 $K^{\mathsf T}$。\code{@} 對前兩維（batch、頭）逐一做矩陣乘法，得到 \code{(B,H,T,T)} 的分數表。
+  \item \textbf{$/\sqrt d$}：除以 \code{math.sqrt(self.head\_dim)}，也就是 $\sqrt{96}$。注意是\textbf{每個頭的維度}，不是整個 $C=768$——因為內積是在每個頭自己的 96 維空間裡算的，3.6 節推導的 $d$ 指的就是它。
+  \item \textbf{\code{.float()}}：先轉成 32 位元浮點數再做後面的運算。訓練時模型常用 16 位元（第 10 課），16 位元算 $e^x$ 容易溢位或失準（float16 最大只能表示約 65504，而 $e^{12}\approx16$ 萬就超過了），轉成 32 位元比較穩。
+  \item \textbf{$+M$}：第 129 行。\code{torch.full((T,T), -inf)} 是一個全為 $-\infty$ 的方陣，\code{.triu(1)} 只保留對角線\textbf{以上}（不含對角線）的部分、其他變 0——正好是 3.7 節的 $M$。寫成 \code{[:, :, :, -seq\_len:]} 是為了 KV cache：有 cache 時，key 的數量比 query 多，遮罩只套在最後 \code{seq\_len} 欄（第 6 課）。
+  \item 第 130 行是另一種遮罩：batch 裡句子長短不一時，要擋住補齊用的 padding 位置。\code{attention\_mask} 是 \code{(B,T)}，兩次 \code{unsqueeze} 變成 \code{(B,1,1,T)}，才能廣播到 \code{(B,H,T,T)} 的分數表上（第 1 課的廣播）。這裡用 $-10^9$ 而不是 $-\infty$：$e^{-10^9}$ 在浮點數裡就是 0，效果相同，又能避免某一列全被遮住時出現 $-\infty-(-\infty)$ 這種算不出來的 \code{nan}。
+  \item \textbf{softmax 和 $\times V$}：第 131 行。\code{dim=-1} 表示沿最後一維（同一列、所有 key）做 softmax，讓每一列加起來是 1，跟 3.2 節一樣；\code{.type\_as(xq)} 轉回原本的精度；\code{@ xv} 就是乘 $V$。\code{attn\_dropout} 在訓練時隨機把一些權重歸零（防止過擬合），MiniMind 預設 dropout 為 0，等於沒作用。
+\end{itemize}
+實際上，條件允許時程式會走第 125–126 行的 \code{F.scaled\_dot\_product\_attention}：
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=125]{python}
+        if self.flash and (seq_len > 1) and (not self.is_causal or past_key_value is None) and (attention_mask is None or torch.all(attention_mask == 1)):
+            output = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=self.dropout if self.training else 0.0, is_causal=self.is_causal)
+\end{minted}
+它算的是\textbf{同一條公式}（\code{is\_causal=True} 就是加因果遮罩，縮放預設就是 $1/\sqrt{d_h}$），但用了 FlashAttention 等技巧，不把整張 $T\times T$ 的分數表存進記憶體，又快又省（第 8 課）。lab 第 2 題會驗證兩者結果相同。
+
+\subsection{接回各頭（第 132–133 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=132]{python}
+        output = output.transpose(1, 2).reshape(bsz, seq_len, -1)
+        output = self.resid_dropout(self.o_proj(output))
+\end{minted}
+第 132 行是 $[\mathrm{head}_1;\dots;\mathrm{head}_H]$：先 \code{transpose} 回 \code{(B,T,H,d\_h)}，再 \code{reshape} 把 $8\times96$ 攤平成 768，等於把 8 個頭的輸出頭尾接起來。第 133 行乘 $W_O$。
+
+\subsection{FFN（第 136–146 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=140]{python}
+        self.gate_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, config.hidden_size, bias=False)
+        self.up_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
+        self.act_fn = ACT2FN[config.hidden_act]
+
+    def forward(self, x):
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+\end{minted}
+第 146 行逐字對應 $\big(\mathrm{SiLU}(xW_{\text{gate}})\odot xW_{\text{up}}\big)W_{\text{down}}$：\code{gate\_proj}、\code{up\_proj}、\code{down\_proj} 就是 $W_{\text{gate}}$、$W_{\text{up}}$、$W_{\text{down}}$；\code{*} 是逐元素相乘 $\odot$；\code{act\_fn} 由第 25 行的 \code{hidden\_act='silu'} 查表得到 SiLU。中間維度 \code{intermediate\_size}=2432 來自第 26 行的公式（見 5.1 節推導框）。注意這個 FFN 是對 \code{(B,T,768)} 的每個位置分別套用的——\code{nn.Linear} 只作用在最後一維，位置之間自然不會互動。
+
+\subsection{Block：Pre-Norm 與殘差（第 191–199 行）}
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=191]{python}
+    def forward(self, hidden_states, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
+        residual = hidden_states
+        hidden_states, present_key_value = self.self_attn(
+            self.input_layernorm(hidden_states), position_embeddings,
+            past_key_value, use_cache, attention_mask
+        )
+        hidden_states += residual
+        hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+        return hidden_states, present_key_value
+\end{minted}
+\begin{itemize}
+  \item 第 192–197 行是 $x\leftarrow x+\mathrm{MHA}(\mathrm{Norm}_1(x))$：第 192 行先把主幹存成 \code{residual}；第 194 行的 \code{input\_layernorm} 只套在\textbf{送進 attention 的那一份}上；第 197 行把 attention 的輸出加回\textbf{沒被正規化過}的 \code{residual}。這就是 Pre-Norm：主幹只被「加」，從不被 Norm 改寫。
+  \item 第 198 行是 $x\leftarrow x+\mathrm{FFN}(\mathrm{Norm}_2(x))$，同樣的結構寫在一行裡。
+  \item 兩個 Norm 是第 187–188 行建立的兩個獨立的 \code{RMSNorm}，各有自己的 $\gamma$。
+\end{itemize}
+
+\subsection{整個模型（第 201–258 行）}
+\begin{itemize}
+  \item 第 206 行建立 embedding 表（$6400\times768$），第 219 行查表：\code{self.embed\_tokens(input\_ids)} 把 \code{(B,T)} 的編號變成 \code{(B,T,768)}。MiniMind 沒有「加位置向量」這一步，位置資訊由 RoPE 在 attention 裡處理（cos、sin 表在第 210–212 行預先算好，第 224 行切出這次需要的位置，第 7 課）。
+  \item 第 208 行用 \code{nn.ModuleList} 建 8 個 block；第 226–234 行的 for 迴圈依序呼叫它們——圖上的「× $L$ 層」。
+  \item 第 235 行：最後的 Norm（Pre-Norm 架構需要的那一個，第 209 行建立）。
+  \item 第 246 行：\code{lm\_head = nn.Linear(768, 6400, bias=False)}，權重形狀 \code{(6400, 768)}，和 embedding 表一樣。第 247 行讓 \code{embed\_tokens.weight} 和 \code{lm\_head.weight} 指向\textbf{同一個}參數物件——這就是權重共享，訓練時兩邊的梯度會加在同一份權重上。
+  \item 第 248 行 \code{post\_init()} 做權重初始化（標準差 0.02 的常態分布，見本課第 10 節〈實作〉）。
+  \item 第 253 行算出 logits，形狀 \code{(B,T,6400)}。
+\end{itemize}
+
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=255]{python}
+        if labels is not None:
+            x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()
+            loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
+\end{minted}
+這兩行就是 3.7 節的「一次訓練 $T$ 題」：\code{logits[..., :-1, :]} 取位置 $0$ 到 $T-2$ 的預測，\code{labels[..., 1:]} 取位置 $1$ 到 $T-1$ 的字當答案——位置 $t$ 的預測對上第 $t+1$ 個字。\code{view(-1, ...)} 把 batch 和位置攤平，所有預測一起算交叉熵再平均。\code{ignore\_index=-100} 表示答案是 $-100$ 的位置不算分（用在 padding，第 11 課 SFT 還會用它跳過問題部分）。
+
+\subsection{本課沒講、MiniMind 多出來的東西}
+\begin{center}\small
+\begin{tabular}{lll}
+\toprule
+東西 & 行號 & 在哪一課 \\
+\midrule
+KV cache & 120–123、216–218 & 第 6 課 \\
+RoPE & 62–84、118–119、210–212、224 & 第 7 課 \\
+QK-Norm & 104–105、117 & 第 8 課 \\
+GQA（\code{repeat\_kv}） & 86–89、101–102、124 & 第 8 課 \\
+MoE & 148–181、189、236 & 第 9 課 \\
+\bottomrule
+\end{tabular}
+\end{center}
+你現在可以把 MiniMind 理解成：\textbf{本課的標準 decoder-only Transformer，加上這幾個改良零件}。
+
+\section{實作：自己寫一個迷你 GPT}
+\code{lab.ipynb} 共 7 題，對應本課的順序：
+\begin{enumerate}
+  \item 「平均過去」的三種寫法：迴圈、下三角矩陣、遮罩 + softmax（3.1–3.2 節）。
+  \item 手寫因果 attention，跟 PyTorch 的 \code{scaled\_dot\_product\_attention} 比對（3.5 節）。
+  \item 驗證沒有偷看未來：只改最後一個字，前面位置的輸出不能變（3.7 節）。
+  \item 實測除不除 $\sqrt d$ 的差別（3.6 節）。
+  \item 寫多頭注意力模組（第 4 節）。
+  \item 組出完整的迷你 GPT：重用你在第 1、3 課寫的 RMSNorm 與 SwiGLU，用 Pre-Norm + 殘差（第 5、6 節）。
+  \item 在 MiniMind 的 README 上訓練並生成文字。
+\end{enumerate}
+兩個實作上的眉角：
+\begin{itemize}
+  \item \textbf{初始化}：PyTorch 各層的預設初始值不一定適合 Transformer。例如 \code{nn.Embedding} 預設標準差是 1，在 lab 的模型裡，位置向量會比字的向量（跟 \code{lm\_head} 共用；\code{nn.Linear} 預設是均勻分布，標準差約 $1/\sqrt{3C}$，lab 的 $C=128$ 時約 0.05）大約 20 倍，字的資訊被位置淹沒。常見做法是權重用標準差 0.02 的常態分布初始化（GPT-2 另外把殘差路徑上的輸出投影再縮小 $1/\sqrt{N}$ 倍）。lab 改成這樣之後訓練快很多。
+  \item \textbf{過擬合}：回顧第 3 課的三個名詞。\textbf{過擬合}（overfitting）是模型把訓練資料「背」起來，而不是學到規律：訓練資料上 loss 很低，沒看過的資料上表現卻變差。為了檢查，我們把資料留一小部分（例如 10\%）完全不拿來訓練，叫\textbf{驗證集}（validation set）；訓練中定期在驗證集上算 loss。當驗證集的 loss 開始回升，就代表開始背答案了，這時停下來、保留驗證 loss 最低的那一版，叫 \textbf{early stopping}。lab 的語料只有三萬多字，一百萬參數的模型兩三百步就開始死背，驗證集 loss 反而回升，所以只保留驗證集最好的那一版（early stopping）。最好的驗證集 loss 約 3.2，第 4 課的 bigram 約 3.9——能看到整段前文，確實猜得比較準。
+\end{itemize}
+
+\section{習題}
+\begin{enumerate}
+  \item 用「我愛貓」的例子說明：為什麼鏈鎖律分解是精確的，而不是近似？那語言模型的「近似」發生在哪裡？
+  \item 如果拿掉因果遮罩，照樣用整句話訓練，訓練 loss 會變怎樣？這樣訓練出來的模型拿去生成會發生什麼事？
+  \item 手算：在 3.4 節的例子裡，算出位置 1「吃」的注意力權重與輸出 $y_1$（它的 query 是 $q_1=(0,2)$），對照 3.5 節圖中第二列的數字。
+  \item 如果 $q$、$k$ 每一維的變異數是 $\sigma^2$ 而不是 1，要除以多少，分數的變異數才會是 1？
+  \item 證明 $\sum_j \partial p_i/\partial z_j=0$（$p=\mathrm{softmax}(z)$）。這代表把所有分數同時加上同一個常數會怎樣？另外：如果遮罩不用 $-\infty$，而只是把被遮的分數減 5，3.4 節「吃」那一列被遮住的「魚」會分到多少權重？
+  \item 設 $C=4096$、$L=32$，FFN 用 SwiGLU、中間維度 $\tfrac83C$，不用 GQA。估算不含 embedding 的參數量。
+  \item 不用遮罩、也沒有位置資訊，只有 attention，最後把所有位置的輸出取平均當作整句的表示。用 3.8 節的結論說明：為什麼「狗咬人」和「人咬狗」會得到\textbf{完全相同}的表示？
+  \item Pre-Norm 為什麼在最後還要一個 Norm？Post-Norm 需要嗎？
+  \item MiniMind 的 embedding 占總參數 7.7\%。如果詞表擴大到 15 萬（像 Qwen），其他不變，embedding 會占多少？這時權重共享省下的參數，占「不共享時的總參數」多少？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Vaswani et al., \emph{Attention Is All You Need}, NeurIPS 2017.——Transformer 原始論文。第 3.2 節（attention 與縮放）、第 4 節（為什麼用 self-attention）最值得讀。
+  \item Bahdanau, Cho, Bengio, \emph{Neural Machine Translation by Jointly Learning to Align and Translate}, 2014.——注意力機制的起點。
+  \item Radford et al., \emph{Improving Language Understanding by Generative Pre-Training}（GPT-1）, 2018；\emph{Language Models are Unsupervised Multitask Learners}（GPT-2）, 2019；Brown et al., \emph{Language Models are Few-Shot Learners}（GPT-3）, 2020.
+  \item He et al., \emph{Deep Residual Learning for Image Recognition}, CVPR 2016.——殘差連接。
+  \item Ba, Kiros, Hinton, \emph{Layer Normalization}, 2016；Zhang \& Sennrich, \emph{Root Mean Square Layer Normalization}, 2019.
+  \item Xiong et al., \emph{On Layer Normalization in the Transformer Architecture}, ICML 2020.——Pre-Norm 與 Post-Norm。
+  \item Shazeer, \emph{GLU Variants Improve Transformer}, 2020.——SwiGLU。
+  \item Geva et al., \emph{Transformer Feed-Forward Layers Are Key-Value Memories}, EMNLP 2021.
+  \item Press \& Wolf, \emph{Using the Output Embedding to Improve Language Models}, 2017.——權重共享。
+  \item Jay Alammar，〈The Illustrated Transformer〉（\url{https://jalammar.github.io/illustrated-transformer/}）：大量圖解，適合跟本課對照。
+  \item Andrej Karpathy，〈Let's build GPT: from scratch, in code, spelled out〉影片（\url{https://www.youtube.com/watch?v=kCc8FmEb1nY}）。lab 的程式結構與影片一致。
+\end{itemize}
+
+\end{document}

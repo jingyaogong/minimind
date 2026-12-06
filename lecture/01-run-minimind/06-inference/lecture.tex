@@ -1,0 +1,402 @@
+\documentclass[11pt]{article}
+\usepackage{../../common/lecture}
+\renewcommand{\lecturechapter}{第 1 章 跑起來}
+
+\begin{document}
+\makelecturetitle{6}{讓 MiniMind 開口說話}{權重、對話模板與 generate 逐行解析}{4 小時}
+
+\begin{goals}
+  \item 分得清 MiniMind 的兩種權重格式，會用 \code{eval\_llm.py} 跟模型對話
+  \item 看懂對話模板（chat template）把一段對話變成什麼字串，包括思考標籤 \code{<think>}
+  \item 逐行讀懂 \code{generate}（\code{model\_minimind.py} 第 261–293 行）：temperature、top-k、top-p、重複懲罰、結束判斷
+  \item 理解 KV cache 為什麼能加速、存了什麼、要佔多少記憶體
+  \item 分得清推理的兩個階段：prefill（讀完提示）與 decode（一個一個生成）
+\end{goals}
+
+\textbf{先修}：第 0 章全部，特別是第 4 課（生成的基本迴圈）與第 5 課（attention）。
+
+\section{兩種權重格式}
+
+第 3 課提過，「下載預訓練權重」下載的就是一份 \code{state\_dict}。先認識幾個這一課會出現的名詞：
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+名詞 & 一句話 \\
+\midrule
+Hugging Face \code{transformers} & 最常用的模型函式庫，內建上百種模型架構 \\
+Qwen3 & 阿里巴巴的開源模型系列；MiniMind 的架構跟它一樣（下面的框） \\
+vLLM、llama.cpp、ollama & 專門用來\textbf{推理}（使用模型）的高效能工具；GGUF 是 llama.cpp 的權重格式 \\
+ModelScope & 跟 Hugging Face 類似的模型下載網站 \\
+超參數 & 人設定、不經訓練的數字，例如層數、hidden size、學習率 \\
+dense 模型 & 一般的模型（相對於第 9 課的 MoE） \\
+SFT & 監督式微調（第 11 課）：用對話資料再訓練，讓模型學會一問一答 \\
+LoRA & 第 12 課的輕量微調；\code{eval\_llm.py} 預設不啟用 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+MiniMind 提供兩種包裝：
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+ & PyTorch 格式（\code{.pth}） & transformers 格式（資料夾） \\
+\midrule
+長相 & 單一檔案，如 \code{out/full\_sft\_768.pth} & 資料夾，如 \code{minimind-3/} \\
+內容 & 只有「名稱 → tensor」的字典 & 權重 + \code{config.json}（記錄架構與超參數）+ tokenizer 與對話模板 \\
+誰會產生 & 本 repo 的訓練腳本（第 3 章） & \code{scripts/convert\_model.py} 從 \code{.pth} 轉出來 \\
+用哪份程式碼跑 & 本 repo 的 \code{MiniMindForCausalLM} & 由 \code{config.json} 決定；\code{convert\_model.py} 預設轉成 transformers \textbf{內建的} \code{Qwen3ForCausalLM}（見下方說明） \\
+誰能讀 & 本 repo & Hugging Face \code{transformers}、vLLM 等可直接讀取；ollama 需要 llama.cpp 的 GGUF 格式（README 也提供了現成的 ollama 模型） \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{eval\_llm.py} 第 13–32 行同時支援兩種：
+
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=13]{python}
+def init_model(args):
+    tokenizer = AutoTokenizer.from_pretrained(args.load_from)
+    if os.path.basename(os.path.normpath(args.load_from)) == 'model':
+        model = MiniMindForCausalLM(MiniMindConfig(
+            hidden_size=args.hidden_size,
+            num_hidden_layers=args.num_hidden_layers,
+            use_moe=bool(args.use_moe),
+            inference_rope_scaling=args.inference_rope_scaling
+        ))
+        moe_suffix = '_moe' if args.use_moe else ''
+        ckp = f'./{args.save_dir}/{args.weight}_{args.hidden_size}{moe_suffix}.pth'
+        model.load_state_dict(torch.load(ckp, map_location=args.device), strict=True)
+        if args.lora_weight != 'None':
+            apply_lora(model, rank=args.lora_rank)
+            load_lora(model, f'./{args.save_dir}/{args.lora_weight}_{args.hidden_size}{moe_suffix}.pth')
+    else:
+        model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
+    get_model_params(model, model.config)
+    if torch.device(args.device).type == 'cuda': model = model.half()
+    return model.eval().to(args.device), tokenizer
+\end{minted}
+
+\begin{mmbox}[MiniMind 其實就是一個縮小版的 Qwen3]
+\code{scripts/convert\_model.py} 主程式預設呼叫的是 \code{convert\_torch2transformers}（第 40 行）：它建立一個 transformers 內建的 \code{Qwen3ForCausalLM}，用 MiniMind 的超參數設定，再把 MiniMind 的 \code{state\_dict} 以 \code{strict=True} 直接載入。能 strict 載入，代表兩者的參數名稱和 shape \textbf{一一對應}。我實際測過：隨機初始化的 MiniMind 權重載入 Qwen3 類別後，兩者對同一段輸入算出的 logits 完全相同（最大差異 0.0）。lab 第 6 題會讓你自己驗證。
+
+這就是 README 說「整體配置已經向 Qwen3 生態對齊」的具體意思：MiniMind 的 dense 模型在架構上就是 Qwen3 的縮小版，所以能直接用 transformers、vLLM 等支援 Qwen3 的工具（ollama 則要先轉成 GGUF 格式）。（另一個函式 \code{convert\_torch2transformers\_minimind} 則保留 MiniMind 自己的類別，需要 \code{trust\_remote\_code}。）
+\end{mmbox}
+
+\begin{itemize}
+  \item \code{--load\_from model}（預設）：走 PyTorch 格式。先用本 repo 的類別建一個同結構的模型，再依 \code{--weight}（例如 \code{full\_sft}）拼出檔名 \code{out/full\_sft\_768.pth} 讀入。\code{strict=True} 代表名稱或 shape 有任何對不上就報錯——這正是第 3 課說的「結構要一樣」。
+  \item 其他路徑：走 transformers 格式，由 \code{AutoModelForCausalLM} 依資料夾裡的 \code{config.json} 決定要用哪個類別建模型。如果是 Qwen3 結構，用的就是 transformers 內建的程式碼；\code{trust\_remote\_code=True} 只在資料夾附帶自訂模型程式碼時才會用到，它允許執行那份程式碼——只對你信任的來源這樣做。
+  \item 第 31 行：在 GPU 上推理時整個模型轉成 float16（\code{half()}），省一半記憶體與頻寬。推理不需要梯度，所以不必像訓練那樣保留 float32 的主參數（第 1 課的混合精度）。這裡用的是 float16（1+5+10 位元，範圍比 bfloat16 小、精度較高）；推理時數值範圍的問題較小，所以用它（第 10 課會比較兩者）。
+\end{itemize}
+
+\subsection{下載與執行}
+依 README「快速開始」一節（在 repo 根目錄執行）：
+\begin{minted}{bash}
+# transformers 格式（二選一）
+modelscope download --model gongjy/minimind-3 --local_dir ./minimind-3
+git clone https://huggingface.co/jingyaogong/minimind-3
+python eval_llm.py --load_from ./minimind-3
+
+# PyTorch 格式：把 .pth 放進 ./out/ 之後
+python eval_llm.py --load_from ./model --weight full_sft
+\end{minted}
+\code{.pth} 權重在 README 第 2.3 節附有 ModelScope 的下載頁（\code{gongjy/minimind-3-pytorch}）。另外還有 WebUI（\code{scripts/web\_demo.py}）、OpenAI 相容 API 伺服器（\code{scripts/serve\_openai\_api.py}）等入口。
+
+\begin{warnbox}[兩條路徑用的是不同的 generate]
+本課第 4 節逐行分析的，是 \code{model\_minimind.py} 裡 MiniMind 自己寫的 \code{generate}，對應 \code{--load\_from model} 這條路徑。用 transformers 格式（例如 \code{--load\_from ./minimind-3}，或 WebUI 讀取的資料夾）時，如果資料夾是 Qwen3 結構，呼叫的是 transformers 函式庫自己的 \code{generate}。兩者的 temperature、top-k、top-p 等旋鈕意義相同，但實作細節與預設值不一定相同。
+\end{warnbox}
+
+\begin{warnbox}[本講義的 lab 不需要下載權重]
+lab 的主要題目都用隨機初始化或在 CPU 上臨時訓練的小模型完成，重點是看懂機制。最後有一個選做格子，在 Colab 上下載真正的 \code{minimind-3} 跟它對話；網路下載的步驟依 README，我沒有在撰寫環境中實際執行過。
+\end{warnbox}
+
+\section{對話模板：模型真正看到的字串}
+
+\code{eval\_llm.py} 第 76–79 行決定送進模型的文字：
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=76]{python}
+        if 'pretrain' in args.weight:
+            inputs = tokenizer.bos_token + prompt
+        else:
+            inputs = tokenizer.apply_chat_template(conversation, tokenize=False, add_generation_prompt=True, open_thinking=bool(args.open_thinking))
+\end{minted}
+
+\begin{itemize}
+  \item \textbf{預訓練權重}：只在前面加一個開始記號 \code{<|im\_start|>}，然後讓模型接著寫。預訓練模型只學過「接話」，沒學過對話格式（第 3 課的 \code{PretrainDataset} 就是 bos + 文章 + eos），所以給它對話模板反而奇怪。
+  \item \textbf{SFT 之後的權重}：用對話模板把整段對話包起來。\code{add\_generation\_prompt=True} 代表在最後補上「輪到 assistant 說話」的開頭，模型從那裡開始生成。
+\end{itemize}
+
+以下是 MiniMind 的 tokenizer 實際產生的字串（\code{\textbackslash n} 為換行）：
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+情況 & 模板輸出 \\
+\midrule
+單輪、\code{open\_thinking=False} & \code{<|im\_start|>user\textbackslash n你好<|im\_end|>\textbackslash n<|im\_start|>assistant\textbackslash n<think>\textbackslash n\textbackslash n</think>\textbackslash n\textbackslash n} \\
+單輪、\code{open\_thinking=True} & \code{<|im\_start|>user\textbackslash n你好<|im\_end|>\textbackslash n<|im\_start|>assistant\textbackslash n<think>\textbackslash n} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+差別只在結尾：
+\begin{itemize}
+  \item 關閉思考：模板\textbf{先替模型填好一組空的} \code{<think></think>}，模型接下來自然直接寫答案。
+  \item 開啟思考：模板只放一個 \code{<think>} 起頭，模型接下來會先寫思考過程，自己寫出 \code{</think>} 之後再寫答案。
+\end{itemize}
+也就是說，「要不要思考」不是模型裡的一個開關，而是\textbf{用提示字串的開頭引導模型}。這是 README「5.2 Adaptive Thinking」一節描述的設計；第 11 課講 SFT 時會看到訓練資料如何配合這個設計。
+
+\begin{icbox}[模板 = 協定的封包格式]
+對話模板就像通訊協定的封包格式：\code{<|im\_start|>role} 是 header，\code{<|im\_end|>} 是 end-of-frame。模型在 SFT 階段大量看過這種格式，才「認得」角色的邊界。推理時送的格式只要跟訓練時對不上——少一個換行、角色名拼錯——效果就可能明顯變差，就像收發雙方的協定版本不一致。
+\end{icbox}
+
+\code{--historys N} 會把最近 N 則訊息（user 與 assistant 各算一則）一起放進模板，模型就能看到前文。歷史裡的 assistant 回覆也會被模板包上一組空的 \code{<think></think>}（lab 第 1 題可以看到）。代價是輸入變長；模型能處理的長度有限，訓練時看過的長度更有限（第 3 章）。
+
+\section{解碼策略：從機率到文字}
+模型每一步只給出「下一個字的機率分布」。怎麼從分布選出一個字，叫\textbf{解碼}（decoding）。選法不同，同一個模型寫出的文字品質差很多。
+
+\subsection{Greedy 與 beam search}
+\textbf{Greedy}：每一步選機率最大的字。問題是每一步最好，不代表整句最好。\textbf{手算}：只有 A、B 兩個字、寫兩個字。第一步 $P(A)=0.6$、$P(B)=0.4$；選了 A 之後下一步 A、B 各 0.5；選了 B 之後下一步 $P(A)=0.9$。Greedy 先選 A，整句最好只有 $0.6\times0.5=0.30$；但「BA」是 $0.4\times0.9=0.36$。
+
+\textbf{Beam search} 每一步保留機率最高的 $k$ 條候選句（beam）。上例 $k=2$：第一步保留 A、B 兩條；第二步展開成 AA、AB、BA、BB 四條（0.30、0.30、0.36、0.04），只留最好的兩條 BA、AA——找到了 BA。真實詞表有幾千個字，beam search 就是在每一步只留下 $k$ 條、把其他捨棄。它在翻譯這類「答案相對確定」的任務上很好用。
+
+\subsection{為什麼開放式寫作要抽樣}
+Holtzman 等人（2019）〈The Curious Case of Neural Text Degeneration〉發現：用 greedy 或 beam search 寫開放式文章，常常陷入重複、內容平淡；而人寫的文字，每個字的機率其實並不總是最高的。直接照機率\textbf{抽樣}又會偶爾抽到機率很低的怪字，一錯就越寫越歪。解法是「抽樣，但先把不可能的尾巴砍掉」：
+\begin{itemize}
+  \item \textbf{temperature}：把分布變尖或變平（4.2 節）。
+  \item \textbf{top-k}（Fan 等, 2018）：只在前 $k$ 名裡抽。
+  \item \textbf{top-p}（nucleus sampling，Holtzman 等, 2019）：只在累積機率達到 $p$ 的最少一群裡抽。好處是自動適應：模型很有把握時候選很少，猶豫時候選比較多。
+  \item \textbf{重複懲罰}（Keskar 等, 2019，CTRL）：壓低已經出現過的字。
+\end{itemize}
+
+\subsection{熵：分布有多「猶豫」}
+分布的不確定程度用\textbf{熵}衡量：$H(p)=-\sum_jp_j\ln p_j$。手算：$p=(0.5,0.3,0.15,0.05)$，$H\approx0.35+0.36+0.28+0.15=1.14$ nat；如果是 $(1,0,0,0)$，$H=0$（完全確定）；四個字均勻，$H=\ln4\approx1.39$（最不確定）。溫度越高熵越大、越低熵越小——lab 第 2 題會實際畫出來。
+
+\section{\code{generate} 逐行解析}
+
+第 4 課講過生成的基本迴圈：取最後位置的 logits → 選一個 token → 接上去 → 重複。MiniMind 的 \code{generate}（第 261–293 行）在這個骨架上加了幾個旋鈕。以下是第 261–290 行（省略最後的 \code{streamer.end()} 與 return）：
+
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=261]{python}
+    @torch.inference_mode()
+    def generate(self, inputs=None, attention_mask=None, max_new_tokens=8192, temperature=0.85, top_p=0.85, top_k=50, eos_token_id=2, streamer=None, use_cache=True, num_return_sequences=1, do_sample=True, repetition_penalty=1.0, **kwargs):
+        if do_sample and not 0 < temperature < math.inf: raise ValueError("Sampling temperature must be finite and positive")
+        input_ids = kwargs.pop("input_ids", inputs).repeat(num_return_sequences, 1)
+        attention_mask = attention_mask.repeat(num_return_sequences, 1) if attention_mask is not None else None
+        past_key_values = kwargs.pop("past_key_values", None)
+        finished = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
+        if streamer: streamer.put(input_ids.cpu())
+        for _ in range(max_new_tokens):
+            past_len = past_key_values[0][0].shape[1] if past_key_values else 0
+            outputs = self.forward(input_ids[:, past_len:], attention_mask, past_key_values, use_cache=use_cache, **kwargs)
+            attention_mask = torch.cat([attention_mask, attention_mask.new_ones(attention_mask.shape[0], 1)], -1) if attention_mask is not None else None
+            logits = outputs.logits[:, -1] / temperature if do_sample else outputs.logits[:, -1]
+            if repetition_penalty != 1.0:
+                for i in range(input_ids.shape[0]):
+                    seen = torch.unique(input_ids[i]); score = logits[i, seen]; logits[i, seen] = torch.where(score > 0, score / repetition_penalty, score * repetition_penalty)
+            if do_sample and top_k > 0:
+                logits[logits < torch.topk(logits, top_k)[0][..., -1, None]] = -float('inf')
+            if do_sample and top_p < 1.0:
+                sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+                mask = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1) > top_p
+                logits[mask.scatter(1, sorted_indices, F.pad(mask[..., :-1], (1, 0)))] = -float('inf')
+            next_token = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1) if do_sample else torch.argmax(logits, dim=-1, keepdim=True)
+            if eos_token_id is not None: next_token = torch.where(finished.unsqueeze(-1), next_token.new_full((next_token.shape[0], 1), eos_token_id), next_token)
+            input_ids = torch.cat([input_ids, next_token], dim=-1)
+            past_key_values = outputs.past_key_values if use_cache else None
+            if streamer: streamer.put(next_token.cpu())
+            if eos_token_id is not None:
+                finished |= next_token.squeeze(-1).eq(eos_token_id)
+                if finished.all(): break
+\end{minted}
+
+這段程式用到一些第 1 課沒教過的 PyTorch 函式，先列一張速查表：
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X}
+\toprule
+函式 & 一句話 \\
+\midrule
+\code{x.repeat(n, 1)} & 把第 0 維複製 $n$ 份：同一個提示複製 $n$ 份，一次生成 $n$ 個不同回答（\code{num\_return\_sequences}） \\
+\code{torch.unique} & 列出出現過的不重複元素 \\
+\code{torch.where(c, a, b)} & 逐元素：條件成立取 \code{a}，否則取 \code{b} \\
+\code{torch.topk(x, k)} & 最大的 $k$ 個值與它們的位置 \\
+\code{[..., -1, None]} & 取最後一個（第 $k$ 名的值），再加一個長度 1 的維度，方便跟整列廣播比較 \\
+\code{torch.sort}、\code{torch.cumsum} & 排序、累加 \\
+\code{F.pad(x, (1, 0))} & 在最後一維的左邊補一個 0（False） \\
+\code{mask.scatter(1, idx, src)} & 把 \code{src} 依 \code{idx} 寫回去：「排序後的順序」換回「原本的順序」 \\
+\code{torch.multinomial(p, 1)} & 依機率 \code{p} 抽一個 \\
+\code{new\_full}、\code{eq}、\code{|=} & 建一個填同一個值的 tensor、逐元素比較是否相等、就地做 or \\
+\bottomrule
+\end{tabularx}
+\end{center}
+另外：\code{attention\_mask}（第 271 行）在一批裡有長短不一的提示、需要 padding 時用來遮掉補的位置（第 8 課）；\code{streamer} 是「邊生成邊印出來」用的；第 262 行的檢查是避免溫度設成 0 或無限大。
+
+\subsection{第 270–271 行：只送新的 token}
+\code{past\_len} 是 KV cache 裡已經處理過的長度。第一次迴圈 \code{past\_len=0}，整段提示一起送進去；之後每次只送最後一個新 token（\code{input\_ids[:, past\_len:]}），前面的資訊從 cache 拿。第 5 節詳談。
+
+\subsection{第 273 行：temperature}
+把 logits 除以溫度 $T$ 再做 softmax：
+\[
+p_j = \frac{e^{z_j/T}}{\sum_k e^{z_k/T}}
+\]
+\begin{itemize}
+  \item $T<1$：分數差距被放大，分布變尖，模型更保守、更常選最高分的字。$T\to 0$ 時趨近每次都選最高分（greedy）。
+  \item $T>1$：分數差距被縮小，分布變平，輸出更隨機。$T\to\infty$ 時趨近均勻分布。
+  \item $T=1$：原本的分布。
+\end{itemize}
+\code{eval\_llm.py} 用 0.85（第 46 行），\code{generate} 本身的預設也是 0.85。\code{do\_sample=False} 時不除溫度，直接取 argmax（第 283 行）。
+
+\subsection{第 274–276 行：重複懲罰}
+對已經出現在序列裡的 token，把分數往「不利」的方向調：正分除以 \code{repetition\_penalty}、負分乘以它。（重複懲罰最早出自 CTRL 論文，原本是一律除以懲罰值；但負分被除之後反而變大、那個字更容易出現，所以 Hugging Face transformers 改成「負分改乘」，MiniMind 照這個版本實作。）設成 1.2，一個原本 3.0 分的字會變成 2.5 分，原本 $-1.0$ 的會變成 $-1.2$。小模型很容易陷入同一句話一直重複，這個旋鈕可以緩解。注意 \code{eval\_llm.py} 呼叫時傳的是 \code{repetition\_penalty=1}（第 89 行），也就是\textbf{關閉}。
+
+\subsection{第 277–282 行：top-k 與 top-p}
+兩者都是「先砍掉不可能的候選，再抽樣」，把被砍掉的 logits 設成 $-\infty$（softmax 後機率為 0）：
+\begin{itemize}
+  \item \textbf{top-k}（第 278 行）：找出第 $k$ 大的分數當門檻，低於門檻的全部砍掉，只在前 $k$ 名裡抽。預設 $k=50$。
+  \item \textbf{top-p}（nucleus，第 280–282 行）：把候選按分數由高到低排序，算累積機率，只保留「累積機率剛好達到 $p$」的最少一群字。
+\end{itemize}
+
+top-p 的三行值得仔細看。假設排序後的機率是 $[0.5, 0.3, 0.15, 0.05]$，$p=0.85$：
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+ & 第 1 名 & 第 2 名 & 第 3 名 & 第 4 名 \\
+\midrule
+機率 & 0.50 & 0.30 & 0.15 & 0.05 \\
+累積機率 & 0.50 & 0.80 & 0.95 & 1.00 \\
+\code{mask}（累積 $>p$） & F & F & T & T \\
+右移一格（\code{F.pad(mask[..., :-1], (1,0))}） & F & F & F & T \\
+\bottomrule
+\end{tabular}
+\end{center}
+右移一格的目的是\textbf{保留「讓累積機率越過 $p$」的那一個}：第 3 名讓累積從 0.80 跳到 0.95，如果不保留它，留下的機率總和只有 0.80，不到 $p$。最後用 \code{scatter} 把遮罩從「排序後的順序」放回原本的 token 順序。例如 \code{sorted\_indices=[2,0,3,1]}（排序後第 1 名是原本的 2 號字……），排序後的遮罩是 \code{[F,F,F,T]}；\code{scatter} 把第 $i$ 個值寫到原本的 \code{sorted\_indices[i]} 號位置，得到 \code{[F,T,F,F]}：被砍掉的是原本的 1 號字。
+
+注意兩者是\textbf{先後套用}的：先 top-k，top-p 再對 top-k 剩下的候選重新計算機率。
+
+\subsection{第 283–290 行：抽樣與結束}
+\begin{itemize}
+  \item 第 283 行：\code{do\_sample} 時依機率抽一個（\code{multinomial}），否則取 argmax。
+  \item 第 284 行：已經結束的序列（\code{finished} 為真），之後一律補 eos。一次生成好幾條時，先結束的那條不會繼續亂寫，只是等其他條結束。
+  \item 第 288–290 行：抽到 eos（\code{<|im\_end|>}，編號 2）就標記結束；全部結束就跳出迴圈。
+\end{itemize}
+
+\begin{mmbox}[兩組預設值不一樣]
+\code{generate} 的預設是 \code{top\_p=0.85, top\_k=50}；\code{eval\_llm.py} 呼叫時傳入 \code{top\_p=0.95}（第 47 行），沒傳 \code{top\_k}，所以用的是 \code{generate} 的預設 50。讀程式時要分清楚「函式預設值」和「呼叫端實際傳入的值」。
+\end{mmbox}
+
+\section{KV cache：別把算過的東西再算一遍}
+
+\subsection{問題}
+不用 cache 時，生成第 $t$ 個 token 要把前面 $t-1$ 個 token 整段重新跑一次 forward。但因果遮罩保證：\textbf{前面位置的計算結果，不會因為後面多了一個字而改變}（第 5 課 lab 第 3 題驗證過）。所以每一步重算前面所有位置，都是浪費。
+
+\subsection{存什麼}
+看第 5 課的 attention 公式 $\mathrm{softmax}(qK^{\mathsf T}/\sqrt d)V$：新 token 需要的，是\textbf{它自己的} $q$，和\textbf{所有位置的} $K$、$V$。舊位置的 $K$、$V$ 一旦算出就不會變，存起來就好。這就是 KV cache：每一層存一份到目前為止所有位置的 $K$ 和 $V$。
+
+\begin{mmbox}[第 120–123 行]
+\begin{minted}[linenos,xleftmargin=1.8em,numbersep=5pt,firstnumber=120]{python}
+        if past_key_value is not None:
+            xk = torch.cat([past_key_value[0], xk], dim=1)
+            xv = torch.cat([past_key_value[1], xv], dim=1)
+        past_kv = (xk, xv) if use_cache else None
+\end{minted}
+新 token 的 $k$、$v$ 接在舊的 cache 後面（第 1 維是序列長度），整份再存回去。存的是加過 RoPE（第 119 行）、還沒 \code{repeat\_kv} 的版本，shape 是 \code{(B, T, 4, 96)}——只有 4 個 KV 頭，這正是第 8 課 GQA 省記憶體的地方。
+\end{mmbox}
+
+\subsection{要多少記憶體}
+每個 token、每一層要存 $K$ 和 $V$ 各一份，每份 $\text{kv\_heads}\times\text{head\_dim}$ 個數：
+\[
+\underbrace{2}_{K,V}\times\underbrace{8}_{\text{層}}\times\underbrace{4}_{\text{KV 頭}}\times\underbrace{96}_{\text{head\_dim}}\times\underbrace{2\text{ bytes}}_{\text{float16}} = 12{,}288\ \text{bytes}\approx 12\ \text{KB / token}
+\]
+2048 個 token 約 24 MB。對 MiniMind 這不算什麼，但大模型的層數、頭數、維度都大得多，而且 KV cache 跟「序列長度 × 同時處理的請求數」成正比——在長上下文或大批次的情況下，它可能比模型權重本身還佔記憶體，是長上下文推理的主要瓶頸之一。
+
+\subsection{實測}
+在 CPU 上用預設設定的 MiniMind（隨機權重），提示長度 200、生成 40 個 token：開 cache 約 0.8 秒，關 cache 約 5.7 秒；而且在 greedy 模式下，兩者生成的 token 完全相同。lab 第 5 題會讓你自己量。（實際倍數依機器與長度而變，生成越長、提示越長，差距越大。）
+
+\begin{icbox}[KV cache ≈ 把中間結果存進暫存器]
+這是硬體設計裡最常見的取捨：用儲存換運算。與其每個 cycle 重新算一次某個不變的值，不如算一次存進暫存器。KV cache 把每一層的 $K$、$V$ 存起來，代價是記憶體隨序列長度線性增長。
+\end{icbox}
+
+
+\begin{histbox}[其他讓推理更快、更省的技巧]
+\begin{itemize}
+  \item \textbf{量化}：把權重從 16 位元壓成 8 位元或 4 位元，記憶體與頻寬需求跟著減少，decode 因此變快（decode 常受頻寬限制，見下一節）。llama.cpp 的 GGUF 格式就是一種常見的量化權重格式。
+  \item \textbf{推測解碼}（speculative decoding，Leviathan 等、Chen 等, 2023）：用一個小模型先快速「猜」好幾個字，再讓大模型一次平行檢查；猜對的直接收下。輸出的分布跟只用大模型時完全相同，但大模型跑的次數變少。
+  \item \textbf{連續批次}（Orca，Yu 等, 2022）：一個請求生成完就立刻換新的請求進來，不用等整批結束。\textbf{分頁式 KV cache}（vLLM 的 PagedAttention，Kwon 等, 2023）：把 KV cache 像作業系統的記憶體分頁一樣管理，減少浪費，讓同一張 GPU 同時服務更多請求。
+\end{itemize}
+\end{histbox}
+\section{Prefill 與 decode：推理的兩個階段}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+ & Prefill（第一次迴圈） & Decode（之後每次迴圈） \\
+\midrule
+輸入長度 & 整段提示，例如 200 個 token & 1 個 token \\
+平行度 & 200 個位置可以平行算（一次大矩陣乘法） & 只有 1 個位置 \\
+MiniMind 的 attention & 第 125 行條件成立（\code{seq\_len > 1}、沒有 cache、mask 全為 1）→ 走 FlashAttention 捷徑 & \code{seq\_len = 1} → 走第 128–131 行的手寫版本 \\
+常見瓶頸 & 運算量 & 搬資料：每生成一個 token，都要把所有權重讀過一遍 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+第 129 行的遮罩寫成 \code{scores[:, :, :, -seq\_len:]}，就是為了 decode：有 cache 時 \code{scores} 的最後一維是「cache 長度 + 新 token 數」，遮罩只需要加在新 token 對應的最後 \code{seq\_len} 欄。只有 1 個新 token 時，那個 $1\times1$ 的上三角遮罩全是 0——新 token 本來就可以看到所有舊 token。
+
+\begin{icbox}[decode 為什麼常常卡在記憶體頻寬]
+decode 每一步只處理 1 個 token，卻要把整個模型的權重從記憶體讀一遍——就像一個 datapath 每讀一大塊 SRAM 只做一次 MAC，運算單元大部分時間在等資料。所以大模型的 decode 速度通常受記憶體頻寬限制，而不是算力。一次處理多個請求（batching），讓讀進來的權重被重複利用，是提升吞吐量的主要手段。（MiniMind 太小，在 PyTorch 裡的瓶頸往往是框架本身的額外開銷，不一定是頻寬。）
+\end{icbox}
+
+\section{小結}
+\begin{itemize}
+  \item 兩種權重：\code{.pth}（純 state\_dict，本 repo 類別讀取）與 transformers 資料夾（生態通用）；\code{convert\_model.py} 預設把 MiniMind 轉成 transformers 內建的 Qwen3 結構——兩者架構一一對應。
+  \item 預訓練權重只加 bos 讓它接話；SFT 權重要用對話模板。開不開思考，是由模板結尾放 \code{<think>} 還是空的 \code{<think></think>} 決定。
+  \item \code{generate}：溫度調整分布尖銳度；重複懲罰壓低出現過的字；top-k 留前 $k$ 名、top-p 留累積機率達 $p$ 的最少一群；抽到 eos 就停。
+  \item KV cache 存每層所有位置的 $K$、$V$，每個 token 約 12 KB（float16），讓 decode 每步只算 1 個 token。
+  \item Prefill 平行處理整段提示；decode 一次 1 個 token，常受記憶體頻寬限制。
+\end{itemize}
+
+\begin{trybox}[接下來]
+\code{lab.ipynb} 共 6 題：看懂對話模板、溫度與熵、手寫 top-k/top-p 並逐 token 比對 MiniMind 的 \code{generate}、重複懲罰、KV cache（等價性、加速、大小）、驗證 MiniMind 與 Qwen3 的權重一一對應；最後有一個在 Colab 上下載真實權重的選做格子。
+\end{trybox}
+
+
+\section{對照 MiniMind 程式碼}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+本課的概念 & 行號 & 程式碼 \\
+\midrule
+載入兩種權重格式 & \code{eval\_llm.py} 13–32 & \\
+推理用 float16 & \code{eval\_llm.py} 31 & \code{half()} \\
+溫度、top-p 的呼叫值 & \code{eval\_llm.py} 46–47、89 & 0.85、0.95、重複懲罰 1（關閉） \\
+套用對話模板 & \code{eval\_llm.py} 76–79 & \code{apply\_chat\_template} \\
+轉成 Qwen3 結構 & \code{scripts/convert\_model.py} 40 & \\
+生成迴圈 & \code{model\_minimind.py} 261–293 & \code{generate} \\
+溫度 & 273 & logits 除以 $T$ \\
+重複懲罰 & 274–276 & \\
+top-k、top-p & 277–282 & \\
+抽樣、結束 & 283–290 & \\
+KV cache & 120–123、270–271 & \\
+prefill 走 FlashAttention 的條件 & 125 & \\
+有 cache 時的遮罩 & 129 & 只加在最後 \code{seq\_len} 欄 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{習題}
+\begin{enumerate}
+  \item 用 3.1 節的例子，如果第一步 $P(A)=0.7$，greedy 還會錯過最好的句子嗎？
+  \item 機率 $(0.4,0.3,0.2,0.1)$、$p=0.75$ 時，top-p 保留哪幾個字？
+  \item 手算 $(0.7,0.2,0.1)$ 的熵。溫度調高後，熵會變大還是變小？
+  \item 重複懲罰 1.3，一個原本分數 $-2$ 的字會變成多少？為什麼負分要用乘的？
+  \item 用 MiniMind 的數字，序列總長（含提示）1000 個 token 時 KV cache 有多大？
+  \item 為什麼 decode 階段常常受記憶體頻寬限制，而 prefill 階段比較受運算量限制？
+\end{enumerate}
+
+\section{延伸閱讀}
+\begin{itemize}
+  \item Holtzman et al., \emph{The Curious Case of Neural Text Degeneration}, 2019.——nucleus sampling。
+  \item Fan, Lewis, Dauphin, \emph{Hierarchical Neural Story Generation}, 2018.——top-k。
+  \item Keskar et al., \emph{CTRL: A Conditional Transformer Language Model for Controllable Generation}, 2019.——重複懲罰。
+  \item Leviathan, Kalman, Matias, \emph{Fast Inference from Transformers via Speculative Decoding}, 2023.
+  \item Kwon et al., \emph{Efficient Memory Management for Large Language Model Serving with PagedAttention}（vLLM）, 2023.
+\end{itemize}
+
+\end{document}
