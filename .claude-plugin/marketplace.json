@@ -1,0 +1,13 @@
+{
+  "name": "minimind-agent-marketplace",
+  "owner": {
+    "name": "jingyaogong",
+    "url": "https://github.com/jingyaogong"
+  },
+  "plugins": [
+    {
+      "name": "minimind",
+      "source": "./"
+    }
+  ]
+}
