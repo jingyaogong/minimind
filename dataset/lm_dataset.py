@@ -6,6 +6,20 @@ import random
 from datasets import load_dataset, Features, Sequence, Value
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
+def _require_data_file(path, cls_name):
+    """Validación amable de datasets (Task 11): falla rápido y local.
+
+    Una ruta inexistente debe morir AQUÍ con una pista (dataset/dataset.md
+    documenta cómo obtener los datos), no en un error críptico de `datasets`
+    ni en un FileNotFoundError genérico sin contexto.
+    """
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"{cls_name}: dataset file not found: {path!r} — download/place it "
+            f"as documented in dataset/dataset.md"
+        )
+    return path
+
 def pre_processing_chat(conversations, add_system_ratio=0.2):
     # tool use 数据完整保留不做处理
     if any(conv.get('tools') for conv in conversations): return conversations
@@ -40,6 +54,7 @@ def post_processing_chat(prompt_content, empty_think_ratio=0.2, remove_empty_thi
 class PretrainDataset(Dataset):
     def __init__(self, data_path, tokenizer, max_length=512):
         super().__init__()
+        _require_data_file(data_path, type(self).__name__)
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.samples = load_dataset('json', data_files=data_path, split='train')
@@ -61,6 +76,7 @@ class PretrainDataset(Dataset):
 class SFTDataset(Dataset):
     def __init__(self, jsonl_path, tokenizer, max_length=1024):
         super().__init__()
+        _require_data_file(jsonl_path, type(self).__name__)
         self.tokenizer = tokenizer
         self.max_length = max_length
         features = Features({'conversations': [{'role': Value('string'), 'content': Value('string'), 'reasoning_content': Value('string'), 'tools': Value('string'), 'tool_calls': Value('string')}]})
@@ -125,6 +141,7 @@ class SFTDataset(Dataset):
 class DPODataset(Dataset):
     def __init__(self, file_path, tokenizer, max_length=4096):
         super().__init__()
+        _require_data_file(file_path, type(self).__name__)
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.padding = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
@@ -199,6 +216,7 @@ class DPODataset(Dataset):
 class RLAIFDataset(Dataset):
     def __init__(self, jsonl_path, tokenizer, max_length=1024, thinking_ratio=0.5):
         super().__init__()
+        _require_data_file(jsonl_path, type(self).__name__)
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.thinking_ratio = thinking_ratio  # 按概率开启 thinking
@@ -230,6 +248,7 @@ class RLAIFDataset(Dataset):
 class AgentRLDataset(Dataset):
     def __init__(self, jsonl_path, tokenizer, max_length=1024):
         super().__init__()
+        _require_data_file(jsonl_path, type(self).__name__)
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.samples = []
