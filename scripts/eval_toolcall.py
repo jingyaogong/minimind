@@ -148,6 +148,8 @@ def chat_api(client, messages, tools, args, stream=True):
     print('🧠: ', end='', flush=True)
     content, tool_calls = "", None
     for chunk in response:
+        if not chunk.choices:  # 仅包含用量统计等信息的分片
+            continue
         delta = chunk.choices[0].delta
         if delta.content:
             print(delta.content, end="", flush=True)
