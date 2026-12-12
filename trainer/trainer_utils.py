@@ -10,6 +10,7 @@ import operator
 import random
 import re
 import math
+from collections.abc import Mapping
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -141,6 +142,54 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
         return None
 
 
+# ======== 权重加载检查（H2：架构不兼容的 checkpoint 必须当场失败） ========
+def load_state_dict_checked(model, weights, source=None, allow_missing=()):
+    """加载权重，架构不兼容时立刻抛 RuntimeError，而不是 strict=False 静默部分加载。
+
+    - weights 不是 Mapping（None、张量、路径…）→ TypeError：`not a state_dict:
+      {tipo} source={fuente}`，避免下游裸 AttributeError: 'NoneType' has no 'keys'。
+    - missing/unexpected keys 列出（超过 5 个截断并附真实总数，
+      p.ej. `missing=[..5..] (+7 más)`）+ checkpoint 来源，与推断侧 strict=True 一致。
+    - allow_missing: 允许缺失的 key（精确匹配或前缀），用于 PPO CRITIC 预热 ——
+      它比 actor 多一个随机初始化的 value_head，checkpoint 里本来就没有。
+      ⚠ 前缀 DEBE terminar en '.'（p.ej. "value_head."）： un prefijo sin punto
+      tragaría toda key que empiece igual —— p.ej. "value" también marcaría
+      `value_head_extra.*` como permitida y enmascararía una arquitectura rota.
+    - 尺寸不匹配由 torch 抛出时，连同我们算出的 missing/unexpected 一起报出。
+    """
+    if not isinstance(weights, Mapping):
+        raise TypeError(
+            f'checkpoint incompatible — not a state_dict: '
+            f'{type(weights).__name__} source={source}'
+        )
+    expected = set(model.state_dict().keys())
+    actual = set(weights.keys())
+    missing = sorted(expected - actual)
+    unexpected = sorted(actual - expected)
+    blocking_missing = [
+        k for k in missing
+        if not any(k == a or k.startswith(a) for a in allow_missing)
+    ]
+    load_error = None
+    try:
+        model.load_state_dict(weights, strict=False)
+    except RuntimeError as exc:
+        load_error = str(exc)
+    if blocking_missing or unexpected or load_error:
+        def _fmt(keys, limit=5):
+            # [:5] no debe leer como el total: p.ej. 12 keys malas → 5 + "(+7 más)"
+            if len(keys) <= limit:
+                return f'{keys[:limit]}'
+            return f'{keys[:limit]} (+{len(keys) - limit} más)'
+        msg = f'checkpoint incompatible — missing={_fmt(blocking_missing)} unexpected={_fmt(unexpected)}'
+        if source:
+            msg += f' source={source}'
+        if load_error:
+            msg += f' | {load_error}'
+        raise RuntimeError(msg)
+    return model
+
+
 # ======== 模型初始化 ========
 def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda'):
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
@@ -150,7 +199,7 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
         moe_suffix = '_moe' if lm_config.use_moe else ''
         weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
         weights = torch.load(weight_path, map_location=device)
-        model.load_state_dict(weights, strict=False)
+        load_state_dict_checked(model, weights, source=weight_path)
 
     get_model_params(model, lm_config)
     Logger(f'Trainable Params: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.3f}M')
