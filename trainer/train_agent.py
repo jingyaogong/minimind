@@ -424,9 +424,9 @@ if __name__ == "__main__":
         resume = 'must' if wandb_id else None
         wandb.init(project=args.wandb_project, name=f"Agent-RL-E{args.epochs}-B{args.batch_size}-LR{args.learning_rate}", id=wandb_id, resume=resume)
 
-    model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
+    model, tokenizer = init_model(lm_config, args.from_weight, device=args.device, save_dir=args.save_dir)
 
-    ref_model, _ = init_model(lm_config, args.from_weight, device=args.device)
+    ref_model, _ = init_model(lm_config, args.from_weight, device=args.device, save_dir=args.save_dir)
     ref_model = ref_model.eval().requires_grad_(False)
 
     reward_model = LMForRewardModel(args.reward_model_path, device=args.device, dtype=torch.float16)
