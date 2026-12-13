@@ -1955,6 +1955,8 @@ python llmexport.py --path /path/to/模型路径/ --export mnn --hqq --dst_path 
 
 * [@jaylearnstocode](https://github.com/jaylearnstocode)：[🔗模型结构、注意力机制与训练流程可视化](https://llm-visualization-minimind.vercel.app/)
 
+* [@tomatoyuan](https://github.com/tomatoyuan)：[🔗从零完整复现过程记录](https://github.com/tomatoyuan/minimind-learn)
+
 
 致谢以下优秀的论文与项目：
 

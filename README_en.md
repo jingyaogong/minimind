@@ -1955,6 +1955,8 @@ Thanks to the following contributors for sharing training notes, data processing
 
 * [@jaylearnstocode](https://github.com/jaylearnstocode): [🔗Visualization of Model Architecture, Attention Mechanisms, and Training Pipelines](https://llm-visualization-minimind.vercel.app/)
 
+* [@tomatoyuan](https://github.com/tomatoyuan): [🔗Complete From-Scratch Reproduction Notes](https://github.com/tomatoyuan/minimind-learn)
+
 
 Thanks also to the following papers and projects:
 
