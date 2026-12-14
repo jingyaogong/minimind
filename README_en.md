@@ -870,6 +870,8 @@ The current `toolcall` capability has been merged into the `sft_t2t` / `sft_t2t_
 
 Here, `tools` is attached to the `system` message, and `tool_calls` is attached to the `assistant` message. During training, the `chat_template` automatically expands them into `<tool_call>...</tool_call>` and `<tool_response>...</tool_response>` segments, allowing the model to learn the native tool-call format directly.
 
+To add parallel calculator examples, set aside evaluation questions first, then run `python scripts/prepare_math_sft.py dataset/agent_rl_math.jsonl dataset/math_sft.jsonl` from the repository root. The script writes a sample to the new file only if every expression matches its corresponding `gt` value in order. Use `--as-list` to turn multi-expression prompts into comma-separated lists for mixing with the original prompts during SFT.
+
 Tool Calling's chat template has been unified to parse as:
 
 ```text

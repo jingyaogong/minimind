@@ -872,6 +872,8 @@ cd scripts && python convert_model.py
 
 其中 `tools` 挂在 `system` 消息上，`tool_calls` 挂在 `assistant` 消息上；训练时再由 `chat_template` 自动展开为 `<tool_call>...</tool_call>` 与 `<tool_response>...</tool_response>` 片段，因此现在可以直接学习原生 tool call 格式。
 
+如需补充并行计算器示范，可先留出评测题，再从仓库根目录运行 `python scripts/prepare_math_sft.py dataset/agent_rl_math.jsonl dataset/math_sft.jsonl`。脚本按题面顺序计算各式，仅将结果与 `gt` 逐项一致的样本写入新文件。加上 `--as-list` 可把多项题改写成逗号分隔的算式列表，和原题面示范混合训练。
+
 Tool Calling 的 chat template 已统一支持解析为：
 
 ```text
