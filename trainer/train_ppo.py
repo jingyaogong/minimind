@@ -372,6 +372,7 @@ if __name__ == "__main__":
     base_weight = args.from_weight
     # Actor模型
     actor_model, tokenizer = init_model(lm_config, base_weight, device=args.device)
+    tokenizer.truncation_side = "left"  # 与 GRPO 一致，超长时保留最近的提问和 assistant 生成前缀
     ref_model, _ = init_model(lm_config, base_weight, device=args.device)
     ref_model = ref_model.eval().requires_grad_(False)
     moe_suffix = '_moe' if lm_config.use_moe else ''
