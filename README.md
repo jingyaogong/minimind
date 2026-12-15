@@ -1928,6 +1928,20 @@ python llmexport.py --path /path/to/模型路径/ --export mnn --hqq --dst_path 
 
 * <a href="https://github.com/jingyaogong/minimind/discussions/704">🔗从 MiniMind 训练线性注意力模型</a>
 
+## 📚 推荐内容
+
+一些与 MiniMind 相关的优质教程、二次创作与扩展实践，欢迎通过 [Issue #504](https://github.com/jingyaogong/minimind/issues/504) 追加推荐：
+
+* [MiniMind-in-Depth](https://github.com/hans0809/MiniMind-in-Depth)：MiniMind 的源码解读，包含 tokenizer、RoPE、MoE、KV Cache、pretraining、SFT、LoRA、DPO 等完整流程
+* [Mini-RWKV-7](https://github.com/Alic-Li/Mini_RWKV_7)：🚀 让我们来从头训练一个属于自己的 Mini-RWKV-7 吧 ~ 小小的鹅也能飞得很高喔~
+* 【DataWhale】📚 大语言模型原理与实践教程：[happy-llm](https://github.com/datawhalechina/happy-llm)
+* 【DataWhale】📚 智能体原理与实践教程：[hello-agents](https://github.com/datawhalechina/hello-agents)
+* [MiniMind 文档](https://minimind.readthedocs.io) | [镜像](https://jingyaogong.github.io/minimind)
+* [minimind-ascend](https://github.com/fzkun/minimind-ascend)：基于国产显卡华为昇腾 910B 复现，并且增加 function calling 和 mcp 训练数据集
+* [from-minimind-to-more](https://github.com/Tongyun1/from-minimind-to-more)：从 0 开始训练一个大模型 Minimind 项目的超详细解析，包括但不限于用到的架构、算法，以及大模型面试经验
+* [MiniMind 可视化扩展](https://github.com/jingyaogong/minimind/issues/824)：模型结构、注意力机制和训练流程展示
+* [minimind-hands-on](https://github.com/cypggs/minimind-hands-on)：在 GPU RTX 5090 实践的 7 个可执行 Notebook，覆盖环境导览、架构解剖、分词器训练、预训练、SFT、LoRA、DPO 与 vLLM 部署
+
 # 📌 致谢
 
 > [!NOTE]
