@@ -93,7 +93,7 @@ def execute_tool(name, args, valid_names=None):
         return {"error": f"工具执行失败: {str(e)[:80]}"}
 
 # ======== 多轮 Rollout ========
-def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_new_tokens=256, thinking_ratio=0.5, device="cuda", *, open_thinking=None):
+def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_new_tokens=256, open_thinking=False, device="cuda"):
     valid_names = {t['function']['name'] for t in tools} if tools else set()
     all_outputs = []
     prompt_ids = None
@@ -102,8 +102,6 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
     response_old_logps = []
     final_context = ""
     unfinished = False
-    if open_thinking is None:
-        open_thinking = random.random() < thinking_ratio
     for turn in range(max_turns):
         context = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, tools=tools, open_thinking=open_thinking)
         if prompt_ids is None:
@@ -168,12 +166,10 @@ def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_ge
     all_turn_outputs = []
     all_unfinished = []
     for messages, tools in zip(messages_batch, tools_batch):
-        # 同组轨迹共享初始 prompt，避免跨思考模式计算组内优势
         open_thinking = random.random() < thinking_ratio
         for _ in range(num_gen):
             msgs_copy = [dict(m) for m in messages]
-            completion, context, prompt_ids, response_ids, response_mask, response_old_logps, turn_outputs, unfinished = rollout_single(
-                rollout_engine, tokenizer, msgs_copy, tools, max_turns, max_new_tokens, device=device, open_thinking=open_thinking)
+            completion, context, prompt_ids, response_ids, response_mask, response_old_logps, turn_outputs, unfinished = rollout_single(rollout_engine, tokenizer, msgs_copy, tools, max_turns, max_new_tokens, open_thinking, device)
             all_completions.append(completion)
             all_contexts.append(context)
             all_prompt_ids.append(prompt_ids)
