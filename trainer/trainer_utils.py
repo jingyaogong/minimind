@@ -146,13 +146,11 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
 
 
 # ======== 模型初始化 ========
-def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda', pending_resume=None):
+def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda'):
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
     model = MiniMindForCausalLM(lm_config)
 
-    # 完整断点会在建好模型和适配器后载入。仅含适配器的断点仍需底模。
-    restores_backbone = pending_resume is not None and model.state_dict().keys() <= pending_resume['model'].keys()
-    if from_weight != 'none' and not restores_backbone:
+    if from_weight!= 'none':
         moe_suffix = '_moe' if lm_config.use_moe else ''
         weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
         weights = torch.load(weight_path, map_location=device)
@@ -191,32 +189,33 @@ class SkipBatchSampler(Sampler):
 
 
 class EpochBatchSampler(SkipBatchSampler):
-    def __init__(self, dataset, batch_size, epoch, seed=None, checkpoint=None):
-        world = dist.get_world_size() if dist.is_initialized() else 1
-        rank = dist.get_rank() if dist.is_initialized() else 0
+    def __init__(self, dataset, batch_size, epoch, seed=42, checkpoint=None):
+        distributed = dist.is_initialized()
+        world = dist.get_world_size() if distributed else 1
+        rank = dist.get_rank() if distributed else 0
         self.size = len(dataset)
         self.global_batch = world * batch_size
-        run_seed = 42 if seed is None else seed
-        self.seed = 0 if seed is None and dist.is_initialized() else run_seed
+        self.seed = 0 if distributed else seed  # DistributedSampler 默认用 0 打乱样本
         self.offset = 0
         if checkpoint:
-            # Older DDP samplers used PyTorch's default seed 0 and stored only a local step.
+            # 旧断点只保存本地步数，首次恢复需沿用原来的每卡批量。
             old_world = checkpoint.get('world_size', 1)
             state = checkpoint.get('sampler_state', {})
-            old_ddp = old_world > 1 or (world == 1 and dist.is_initialized())
-            self.seed = state.get('seed', 0 if old_ddp else run_seed)
+            old_ddp = old_world > 1 or (world == 1 and distributed)
+            self.seed = state.get('seed', 0 if old_ddp else seed)
             if checkpoint['epoch'] == epoch:
                 saved_step = checkpoint.get('saved_step', checkpoint.get('step', 0))
                 self.offset = min(self.size, state.get('samples_seen', saved_step * old_world * batch_size))
 
-        setup_seed(run_seed + epoch)
+        # 保留原训练循环对全局随机数的消耗，避免改变 DataLoader 的种子。
+        setup_seed(seed + epoch)
         order = torch.randperm(self.size)
-        if self.seed != run_seed:
+        if self.seed != seed:
             generator = torch.Generator().manual_seed(self.seed + epoch)
             order = torch.randperm(self.size, generator=generator)
         order = order.tolist()
         if self.offset < self.size and world > 1:
-            # Match DistributedSampler padding, including datasets smaller than world size.
+            # 与 DistributedSampler 一样从头补齐，保证各进程的步数相同。
             padding = -(self.size - self.offset) % world
             order.extend(order[i % self.size] for i in range(padding))
         shard = order[self.offset + rank::world] if world > 1 or self.offset else order
