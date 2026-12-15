@@ -375,12 +375,8 @@ if __name__ == "__main__":
     tokenizer.truncation_side = "left"  # 与 GRPO 一致，超长时保留最近的提问和 assistant 生成前缀
     ref_model, _ = init_model(lm_config, base_weight, device=args.device)
     ref_model = ref_model.eval().requires_grad_(False)
-    moe_suffix = '_moe' if lm_config.use_moe else ''
-    ckp = f'{args.save_dir}/{base_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
-    state_dict = torch.load(ckp, map_location=args.device)
-    critic_model = CriticModel(lm_config)
-    critic_model.load_state_dict(state_dict, strict=False)
-    critic_model = critic_model.to(args.device)
+    critic_model = CriticModel(lm_config).to(args.device)
+    critic_model.load_state_dict(actor_model.state_dict(), strict=False)  # 复用 Actor 的初始权重，value_head 单独初始化
     reward_model = LMForRewardModel(args.reward_model_path, device=args.device, dtype=torch.float16)
     # Rollout引擎
     rollout_engine = create_rollout_engine(
