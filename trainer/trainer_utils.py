@@ -86,6 +86,16 @@ def setup_seed(seed: int):
 
 
 # ======== 断点保存与续训 ========
+def should_step_and_save(step, start_step, iters, args):
+    if step == iters:
+        return True, True
+    # 断点不含未提交的梯度，恢复后从第一个新批次开始累积。
+    if (step - start_step) % args.accumulation_steps != 0:
+        return False, False
+    # 若本组批次跨过保存点，等参数更新完成后再保存。
+    return True, step % args.save_interval < args.accumulation_steps
+
+
 def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoch=0, step=0, wandb=None, save_dir='../checkpoints', loader=None, **kwargs):
     os.makedirs(save_dir, exist_ok=True)
     moe_path = '_moe' if lm_config.use_moe else ''
