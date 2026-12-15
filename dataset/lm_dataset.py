@@ -28,10 +28,10 @@ def pre_processing_chat(conversations, add_system_ratio=0.2):
             return [{'role': 'system', 'content': random.choice(SYSTEM_PROMPTS)}] + conversations
     return conversations
 
-def _encode_chat(tokenizer, prompt, messages, max_length, remove_empty_think=None,
+def _encode_chat(tokenizer, render, messages, max_length, remove_empty_think=None,
                  truncation_side='right', padding_side='right'):
+    prompt = render(messages)
     header = f'{tokenizer.bos_token}assistant\n'
-    end = f'{tokenizer.eos_token}\n'
     empty_think = '<think>\n\n</think>\n\n'
     if remove_empty_think is None:
         remove_empty_think = empty_think in prompt and random.random() > 0.2
@@ -39,14 +39,16 @@ def _encode_chat(tokenizer, prompt, messages, max_length, remove_empty_think=Non
     # 先分开提示与答案，避免 BPE 将角色末尾的换行与答案缩进合并。
     parts = []
     cursor = prompt_start = 0
-    for message in messages:
+    for i, message in enumerate(messages):
         if message['role'] != 'assistant':
             content = message.get('content') or ''
             if header in content:  # 跳过正文中引用的助手标记
                 cursor = prompt.index(content, cursor) + len(content)
             continue
-        start = prompt.index(header, cursor) + len(header)
-        cursor = prompt.index(end, start) + len(end)
+        turn = prompt.index(header, cursor)
+        start = turn + len(header)
+        # 回复中也可能引用完整对话。按本轮渲染长度定位结尾，末轮直接复用完整提示。
+        cursor = len(prompt) if i == len(messages) - 1 else turn + len(render([message]))
         parts.extend([prompt[prompt_start:start], prompt[start:cursor]])
         prompt_start = cursor
     if prompt_start < len(prompt) or not parts:
@@ -119,8 +121,7 @@ class SFTDataset(Dataset):
     def __getitem__(self, index):
         sample = self.samples[index]
         conversations = pre_processing_chat(sample['conversations'])
-        prompt = self.create_chat_prompt(conversations)
-        input_ids, mask = _encode_chat(self.tokenizer, prompt, conversations, self.max_length)
+        input_ids, mask = _encode_chat(self.tokenizer, self.create_chat_prompt, conversations, self.max_length)
         labels = [token if active else -100 for token, active in zip(input_ids, mask)]
         # # === 调试打印 ===
         # print(f"\n--- Sample {index} ---")
@@ -144,9 +145,11 @@ class DPODataset(Dataset):
         sample = self.samples[index]
         remove_empty_think = random.random() > 0.2
 
+        def render(messages):
+            return self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+
         def encode(messages):
-            prompt = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-            return _encode_chat(self.tokenizer, prompt, messages, self.max_length, remove_empty_think,
+            return _encode_chat(self.tokenizer, render, messages, self.max_length, remove_empty_think,
                                 truncation_side=self.tokenizer.truncation_side, padding_side=self.tokenizer.padding_side)
 
         chosen_input_ids, chosen_loss_mask = encode(sample['chosen'])
