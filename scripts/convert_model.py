@@ -42,6 +42,8 @@ def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float1
     state_dict = torch.load(torch_path, map_location=device)
     common_config = {
         "vocab_size": lm_config.vocab_size,
+        "bos_token_id": lm_config.bos_token_id,
+        "eos_token_id": lm_config.eos_token_id,
         "hidden_size": lm_config.hidden_size,
         "intermediate_size": lm_config.intermediate_size,
         "num_hidden_layers": lm_config.num_hidden_layers,
