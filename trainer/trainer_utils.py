@@ -86,7 +86,17 @@ def setup_seed(seed: int):
 
 
 # ======== 断点保存与续训 ========
-def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoch=0, step=0, wandb=None, save_dir='../checkpoints', **kwargs):
+def should_step_and_save(step, start_step, iters, args):
+    if step == iters:
+        return True, True
+    # 断点不含未提交的梯度，恢复后从第一个新批次开始累积。
+    if (step - start_step) % args.accumulation_steps != 0:
+        return False, False
+    # 若本组批次跨过保存点，等参数更新完成后再保存。
+    return True, step % args.save_interval < args.accumulation_steps
+
+
+def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoch=0, step=0, wandb=None, save_dir='../checkpoints', loader=None, **kwargs):
     os.makedirs(save_dir, exist_ok=True)
     moe_path = '_moe' if lm_config.use_moe else ''
     resume_path = f'{save_dir}/{weight}_{lm_config.hidden_size}{moe_path}_resume.pth'
@@ -111,6 +121,9 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
             'world_size': dist.get_world_size() if dist.is_initialized() else 1,
             'wandb_id': wandb_id
         }
+        sampler = getattr(loader, 'batch_sampler', None)
+        if isinstance(sampler, EpochBatchSampler):
+            resume_data['sampler_state'] = sampler.state_at(step)
         for key, value in kwargs.items():
             if value is not None:
                 if hasattr(value, 'state_dict'):
@@ -131,8 +144,9 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
             saved_ws = ckp_data.get('world_size', 1)
             current_ws = dist.get_world_size() if dist.is_initialized() else 1
             if saved_ws != current_ws:
-                ckp_data['step'] = ckp_data['step'] * saved_ws // current_ws
-                Logger(f'GPU数量变化({saved_ws}→{current_ws})，step已自动转换为{ckp_data["step"]}')
+                ckp_data['saved_step'] = ckp_data.get('step', 0)
+                ckp_data['step'] = ckp_data['saved_step'] * saved_ws // current_ws
+                Logger(f'GPU数量变化({saved_ws}→{current_ws})，按断点的样本位置继续训练')
             return ckp_data
         return None
 
@@ -179,6 +193,45 @@ class SkipBatchSampler(Sampler):
     def __len__(self):
         total_batches = (len(self.sampler) + self.batch_size - 1) // self.batch_size
         return max(0, total_batches - self.skip_batches)
+
+
+class EpochBatchSampler(SkipBatchSampler):
+    def __init__(self, dataset, batch_size, epoch, seed=42, checkpoint=None):
+        distributed = dist.is_initialized()
+        world = dist.get_world_size() if distributed else 1
+        rank = dist.get_rank() if distributed else 0
+        self.size = len(dataset)
+        self.global_batch = world * batch_size
+        self.seed = 0 if distributed else seed  # DistributedSampler 默认用 0 打乱样本
+        self.offset = 0
+        if checkpoint:
+            # 旧断点只保存本地步数，首次恢复需沿用原来的每卡批量。
+            old_world = checkpoint.get('world_size', 1)
+            state = checkpoint.get('sampler_state', {})
+            old_ddp = old_world > 1 or (world == 1 and distributed)
+            self.seed = state.get('seed', 0 if old_ddp else seed)
+            if checkpoint['epoch'] == epoch:
+                saved_step = checkpoint.get('saved_step', checkpoint.get('step', 0))
+                self.offset = min(self.size, state.get('samples_seen', saved_step * old_world * batch_size))
+
+        # 保留原训练循环对全局随机数的消耗，避免改变 DataLoader 的种子。
+        setup_seed(seed + epoch)
+        order = torch.randperm(self.size)
+        if self.seed != seed:
+            generator = torch.Generator().manual_seed(self.seed + epoch)
+            order = torch.randperm(self.size, generator=generator)
+        order = order.tolist()
+        if self.offset < self.size and world > 1:
+            # 与 DistributedSampler 一样从头补齐，保证各进程的步数相同。
+            padding = -(self.size - self.offset) % world
+            order.extend(order[i % self.size] for i in range(padding))
+        shard = order[self.offset + rank::world] if world > 1 or self.offset else order
+        super().__init__(shard, batch_size)
+        self.start_step = (self.size + self.global_batch - 1) // self.global_batch - len(self)
+
+    def state_at(self, step):
+        seen = self.offset + (step - self.start_step) * self.global_batch
+        return {'seed': self.seed, 'samples_seen': min(self.size, seen)}
 
 
 # ======== 奖励模型 ========
