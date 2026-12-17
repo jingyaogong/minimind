@@ -28,14 +28,46 @@ def pre_processing_chat(conversations, add_system_ratio=0.2):
             return [{'role': 'system', 'content': random.choice(SYSTEM_PROMPTS)}] + conversations
     return conversations
 
-def post_processing_chat(prompt_content, empty_think_ratio=0.2, remove_empty_think=None):
-    # 以80%概率移除空思考标签
-    if '<think>\n\n</think>\n\n' in prompt_content:
-        if remove_empty_think is None:
-            remove_empty_think = random.random() > empty_think_ratio
-        if remove_empty_think:
-            prompt_content = prompt_content.replace('<think>\n\n</think>\n\n', '')
-    return prompt_content
+def _encode_chat(tokenizer, render, messages, max_length, remove_empty_think=None,
+                 truncation_side='right', padding_side='right'):
+    prompt = render(messages)
+    header = f'{tokenizer.bos_token}assistant\n'
+    empty_think = '<think>\n\n</think>\n\n'
+    if remove_empty_think is None:
+        remove_empty_think = empty_think in prompt and random.random() > 0.2
+
+    # 先分开提示与答案，避免 BPE 将角色末尾的换行与答案缩进合并。
+    parts = []
+    cursor = prompt_start = 0
+    for i, message in enumerate(messages):
+        if message['role'] != 'assistant':
+            content = message.get('content') or ''
+            if header in content:  # 跳过正文中引用的助手标记
+                cursor = prompt.index(content, cursor) + len(content)
+            continue
+        turn = prompt.index(header, cursor)
+        start = turn + len(header)
+        # 回复中也可能引用完整对话。按本轮渲染长度定位结尾，末轮直接复用完整提示。
+        cursor = len(prompt) if i == len(messages) - 1 else turn + len(render([message]))
+        parts.extend([prompt[prompt_start:start], prompt[start:cursor]])
+        prompt_start = cursor
+    if prompt_start < len(prompt) or not parts:
+        parts.append(prompt[prompt_start:])
+    if remove_empty_think:
+        parts = [part.replace(empty_think, '') for part in parts]
+
+    input_ids, mask = [], []
+    for i, ids in enumerate(tokenizer(parts, add_special_tokens=False).input_ids):
+        input_ids.extend(ids)
+        mask.extend([i % 2] * len(ids))  # 提示和答案交替，只有答案参与训练
+    if len(input_ids) > max_length:
+        window = slice(-max_length, None) if truncation_side == 'left' else slice(max_length)
+        return input_ids[window], mask[window]
+    padding = max_length - len(input_ids)
+    pad_ids = [tokenizer.pad_token_id] * padding
+    if padding_side == 'left':
+        return pad_ids + input_ids, [0] * padding + mask
+    return input_ids + pad_ids, mask + [0] * padding
 
 class PretrainDataset(Dataset):
     def __init__(self, data_path, tokenizer, max_length=512):
@@ -65,8 +97,6 @@ class SFTDataset(Dataset):
         self.max_length = max_length
         features = Features({'conversations': [{'role': Value('string'), 'content': Value('string'), 'reasoning_content': Value('string'), 'tools': Value('string'), 'tool_calls': Value('string')}]})
         self.samples = load_dataset('json', data_files=jsonl_path, split='train', features=features)
-        self.bos_id = tokenizer(f'{tokenizer.bos_token}assistant\n', add_special_tokens=False).input_ids
-        self.eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
 
     def __len__(self):
         return len(self.samples)
@@ -88,32 +118,11 @@ class SFTDataset(Dataset):
             tools=tools
         )
 
-    def generate_labels(self, input_ids):
-        labels = [-100] * len(input_ids)
-        i = 0
-        while i < len(input_ids):
-            if input_ids[i:i + len(self.bos_id)] == self.bos_id:
-                start = i + len(self.bos_id)
-                end = start
-                while end < len(input_ids):
-                    if input_ids[end:end + len(self.eos_id)] == self.eos_id:
-                        break
-                    end += 1
-                for j in range(start, min(end + len(self.eos_id), self.max_length)):
-                    labels[j] = input_ids[j]
-                i = end + len(self.eos_id) if end < len(input_ids) else len(input_ids)
-            else:
-                i += 1
-        return labels
-
     def __getitem__(self, index):
         sample = self.samples[index]
         conversations = pre_processing_chat(sample['conversations'])
-        prompt = self.create_chat_prompt(conversations)
-        prompt = post_processing_chat(prompt)
-        input_ids = self.tokenizer(prompt).input_ids[:self.max_length]
-        input_ids += [self.tokenizer.pad_token_id] * (self.max_length - len(input_ids))
-        labels = self.generate_labels(input_ids)
+        input_ids, mask = _encode_chat(self.tokenizer, self.create_chat_prompt, conversations, self.max_length)
+        labels = [token if active else -100 for token, active in zip(input_ids, mask)]
         # # === 调试打印 ===
         # print(f"\n--- Sample {index} ---")
         # for i, (x, y) in enumerate(zip(input_ids[:-1], labels[1:])):
@@ -127,9 +136,6 @@ class DPODataset(Dataset):
         super().__init__()
         self.tokenizer = tokenizer
         self.max_length = max_length
-        self.padding = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
-        self.bos_id = tokenizer(f'{tokenizer.bos_token}assistant\n', add_special_tokens=False).input_ids
-        self.eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
         self.samples = load_dataset('json', data_files=file_path, split='train')
 
     def __len__(self):
@@ -137,30 +143,17 @@ class DPODataset(Dataset):
 
     def __getitem__(self, index):
         sample = self.samples[index]
-        chosen = sample['chosen']  # 是一个 list，里面包含若干 {role, content}
-        rejected = sample['rejected']  # 同上
-        chosen_prompt = self.tokenizer.apply_chat_template(
-            chosen, tokenize=False, add_generation_prompt=False
-        )
-
-        rejected_prompt = self.tokenizer.apply_chat_template(
-            rejected, tokenize=False, add_generation_prompt=False
-        )
         remove_empty_think = random.random() > 0.2
-        chosen_prompt = post_processing_chat(chosen_prompt, remove_empty_think=remove_empty_think)
-        rejected_prompt = post_processing_chat(rejected_prompt, remove_empty_think=remove_empty_think)
-        chosen_encoding = self.tokenizer(
-            chosen_prompt, truncation=True, max_length=self.max_length, padding='max_length'
-        )
-        rejected_encoding = self.tokenizer(
-            rejected_prompt, truncation=True, max_length=self.max_length, padding='max_length'
-        )
 
-        chosen_input_ids = chosen_encoding['input_ids']
-        chosen_loss_mask = self.generate_loss_mask(chosen_input_ids)
+        def render(messages):
+            return self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
 
-        rejected_input_ids = rejected_encoding['input_ids']
-        rejected_loss_mask = self.generate_loss_mask(rejected_input_ids)
+        def encode(messages):
+            return _encode_chat(self.tokenizer, render, messages, self.max_length, remove_empty_think,
+                                truncation_side=self.tokenizer.truncation_side, padding_side=self.tokenizer.padding_side)
+
+        chosen_input_ids, chosen_loss_mask = encode(sample['chosen'])
+        rejected_input_ids, rejected_loss_mask = encode(sample['rejected'])
         x_chosen = torch.tensor(chosen_input_ids[:-1], dtype=torch.long)
         y_chosen = torch.tensor(chosen_input_ids[1:], dtype=torch.long)
         mask_chosen = torch.tensor(chosen_loss_mask[1:], dtype=torch.long)
@@ -176,24 +169,6 @@ class DPODataset(Dataset):
             'y_rejected': y_rejected,
             'mask_rejected': mask_rejected
         }
-
-    def generate_loss_mask(self, input_ids):
-        loss_mask = [0] * len(input_ids)
-        i = 0
-        while i < len(input_ids):
-            if input_ids[i:i + len(self.bos_id)] == self.bos_id:
-                start = i + len(self.bos_id)
-                end = start
-                while end < len(input_ids):
-                    if input_ids[end:end + len(self.eos_id)] == self.eos_id:
-                        break
-                    end += 1
-                for j in range(start, min(end + len(self.eos_id), self.max_length)):
-                    loss_mask[j] = 1
-                i = end + len(self.eos_id) if end < len(input_ids) else len(input_ids)
-            else:
-                i += 1
-        return loss_mask
 
 
 class RLAIFDataset(Dataset):
