@@ -108,15 +108,17 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
             current_aux_loss = res.aux_loss.item() if lm_config_student.use_moe else 0.0
             current_lr = optimizer.param_groups[-1]['lr']
             eta_min = spend_time / max(step - start_step, 1) * (iters - step) // 60
+            distill_metric = {'distill_loss': distill_loss.item()} if teacher_model is not None else {}
+            distill_text = f"{distill_metric['distill_loss']:.4f}" if distill_metric else "off"
             
-            Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, ce: {current_ce_loss:.4f}, aux_loss: {current_aux_loss:.4f}, distill: {distill_loss.item():.4f}, learning_rate: {current_lr:.8f}, epoch_time: {eta_min:.3f}min')
+            Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, ce: {current_ce_loss:.4f}, aux_loss: {current_aux_loss:.4f}, distill: {distill_text}, learning_rate: {current_lr:.8f}, epoch_time: {eta_min:.3f}min')
             
             if wandb:
                 wandb.log({
                     "loss": current_loss,
                     "ce_loss": current_ce_loss,
                     "aux_loss": current_aux_loss,
-                    "distill_loss": distill_loss.item() if teacher_model is not None else 0.0,
+                    **distill_metric,
                     "learning_rate": current_lr,
                     "epoch_time": eta_min
                 })
@@ -199,10 +201,10 @@ if __name__ == "__main__":
     # ========== 5. 定义学生和教师模型 ==========
     model, tokenizer = init_model(lm_config_student, args.from_student_weight, device=args.device)
     Logger(f'学生模型总参数量：{sum(p.numel() for p in model.parameters()) / 1e6:.3f} M')
-    teacher_model, _ = init_model(lm_config_teacher, args.from_teacher_weight, device=args.device)
-    teacher_model.eval()
-    teacher_model.requires_grad_(False)
-    Logger(f'教师模型总参数量：{sum(p.numel() for p in teacher_model.parameters()) / 1e6:.3f} M')
+    teacher_model = None
+    if args.alpha != 1.0:
+        teacher_model, _ = init_model(lm_config_teacher, args.from_teacher_weight, device=args.device)
+        Logger(f'教师模型总参数量：{sum(p.numel() for p in teacher_model.parameters()) / 1e6:.3f} M')
     train_ds = SFTDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
