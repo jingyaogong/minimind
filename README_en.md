@@ -1928,6 +1928,20 @@ Alternatively, test it with the mobile app.
 
 * <a href="https://github.com/jingyaogong/minimind/discussions/704">🔗Training Linear Attention Models from MiniMind</a>
 
+## 📚 Recommended Content
+
+Some high-quality tutorials, derivative works, and extended practices related to MiniMind. Contributions are welcome via [Issue #504](https://github.com/jingyaogong/minimind/issues/504):
+
+* [MiniMind-in-Depth](https://github.com/hans0809/MiniMind-in-Depth): In-depth interpretation of MiniMind source code, covering tokenizer, RoPE, MoE, KV Cache, pretraining, SFT, LoRA, DPO and the complete pipeline
+* [Mini-RWKV-7](https://github.com/Alic-Li/Mini_RWKV_7): 🚀 Let's train our own Mini-RWKV-7 from scratch ~ even a little goose can fly high
+* 【DataWhale】📚 Large Language Model Principles and Practice Tutorial: [happy-llm](https://github.com/datawhalechina/happy-llm)
+* 【DataWhale】📚 Intelligent Agent Principles and Practice Tutorial: [hello-agents](https://github.com/datawhalechina/hello-agents)
+* [MiniMind Documentation](https://minimind.readthedocs.io) | [Mirror](https://jingyaogong.github.io/minimind)
+* [minimind-ascend](https://github.com/fzkun/minimind-ascend): Reproduction on Huawei Ascend 910B domestic GPUs, with additional function calling and MCP training datasets
+* [from-minimind-to-more](https://github.com/Tongyun1/from-minimind-to-more): Ultra-detailed analysis of the Minimind project from scratch, including architectures, algorithms, and LLM interview experience
+* [MiniMind Visualization Extension](https://github.com/jingyaogong/minimind/issues/824): Model architecture, attention mechanisms, and training pipeline visualization
+* [minimind-hands-on](https://github.com/cypggs/minimind-hands-on): 7 executable Notebooks practicing MiniMind on RTX 5090, covering environment setup, architecture dissection, tokenizer training, pretraining, SFT, LoRA, DPO, and vLLM deployment
+
 # 📌 Acknowledgments
 
 > [!NOTE]
