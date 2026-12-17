@@ -354,13 +354,13 @@ def main():
 
         tools = [t for t in TOOLS if t['function']['name'] in st.session_state.get('selected_tools', [])] or None
         sys_prompt = [] if tools else [{"role": "system", "content": "你是MiniMind，一个乐于助人、知识渊博的AI助手。请用完整且友好的方式回答用户问题。"}]
-        st.session_state.chat_messages = sys_prompt + st.session_state.chat_messages[-(st.session_state.history_chat_num + 1):]
+        st.session_state.chat_messages = st.session_state.chat_messages[-(st.session_state.history_chat_num + 1):]
         template_kwargs = {"tokenize": False, "add_generation_prompt": True}
         if st.session_state.get('enable_thinking', False):
             template_kwargs["open_thinking"] = True
         if tools:
             template_kwargs["tools"] = tools
-        new_prompt = tokenizer.apply_chat_template(st.session_state.chat_messages, **template_kwargs)
+        new_prompt = tokenizer.apply_chat_template(sys_prompt + st.session_state.chat_messages, **template_kwargs)
 
         inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
 
@@ -402,7 +402,7 @@ def main():
                     pass
             full_answer += "\n" + "\n".join(tool_results) + "\n"
             placeholder.markdown(process_assistant_content(full_answer, is_streaming=True), unsafe_allow_html=True)
-            new_prompt = tokenizer.apply_chat_template(st.session_state.chat_messages, **template_kwargs)
+            new_prompt = tokenizer.apply_chat_template(sys_prompt + st.session_state.chat_messages, **template_kwargs)
             inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
             streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
             generation_kwargs["input_ids"] = inputs.input_ids
