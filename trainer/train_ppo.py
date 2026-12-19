@@ -72,7 +72,6 @@ def calculate_rewards(prompts, responses, reward_model):
 def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_scheduler, critic_scheduler, reward_model, start_step=0, wandb=None):
     actor_model.train()
     critic_model.train()
-    grad_accum_step = 0
 
     for step, batch in enumerate(loader, start=start_step + 1):
         prompts = batch["prompt"]  # list[str], length B
@@ -145,6 +144,7 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
             advantages = (advantages - adv_mean) * torch.rsqrt(adv_var + 1e-8) * resp_policy_mask
 
         mb_size = max(1, min(args.mini_batch_size, B))
+        grad_accum_step = 0
         stop_ppo = False
         policy_loss_sum = 0.0
         value_loss_sum = 0.0
@@ -225,6 +225,8 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
                 aux_loss_sum += aux_loss.item()
                 log_count += 1
 
+                if stop_ppo:
+                    break
                 grad_accum_step += 1
 
                 if grad_accum_step % args.accumulation_steps == 0:
