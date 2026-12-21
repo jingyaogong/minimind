@@ -59,7 +59,7 @@ def init_model(args):
     if os.path.basename(os.path.normpath(args.load_from)) == 'model':
         model = MiniMindForCausalLM(MiniMindConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe)))
         moe_suffix = '_moe' if args.use_moe else ''
-        ckp = f'./{args.save_dir}/{args.weight}_{args.hidden_size}{moe_suffix}.pth'
+        ckp = os.path.join(args.save_dir, f'{args.weight}_{args.hidden_size}{moe_suffix}.pth')
         model.load_state_dict(torch.load(ckp, map_location=args.device), strict=True)
     else:
         model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
@@ -148,6 +148,8 @@ def chat_api(client, messages, tools, args, stream=True):
     print('🧠: ', end='', flush=True)
     content, tool_calls = "", None
     for chunk in response:
+        if not chunk.choices:  # 仅包含用量统计等信息的分片
+            continue
         delta = chunk.choices[0].delta
         if delta.content:
             print(delta.content, end="", flush=True)

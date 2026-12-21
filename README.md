@@ -11,7 +11,9 @@
 [![GitHub Code License](https://img.shields.io/github/license/jingyaogong/minimind)](LICENSE)
 [![GitHub last commit](https://img.shields.io/github/last-commit/jingyaogong/minimind)](https://github.com/jingyaogong/minimind/commits/master)
 [![GitHub pull request](https://img.shields.io/badge/PRs-welcome-blue)](https://github.com/jingyaogong/minimind/pulls)
+[![Collection](https://img.shields.io/badge/%20-MiniMind%20Collection-624aff?logo=modelscope&labelColor=555)](https://www.modelscope.cn/profile/gongjy)
 [![Collection](https://img.shields.io/badge/🤗-MiniMind%20%20Collection-blue)](https://huggingface.co/collections/jingyaogong/minimind-66caf8d999f5c7fa64f399e5)
+[![Open in ModelScope Notebook](https://img.shields.io/badge/%20-Open%20in%20ModelScope%20Notebook-624aff?logo=modelscope&labelColor=555)](https://modelscope.cn/gallery/gongjy/a8f1390d-78a9-4570-910c-7a360cad66a4)
 
 </div>
 
@@ -47,7 +49,7 @@
 
 ![minimind-3](./images/minimind-3.gif)
 
-[🔗 在线体验](https://www.modelscope.cn/studios/gongjy/MiniMind) | [🔗 视频介绍](https://www.bilibili.com/video/BV12dHPeqE72)
+[🔗 在线体验](https://www.modelscope.cn/studios/gongjy/MiniMind) | [🔗 视频介绍](https://www.bilibili.com/video/BV12dHPeqE72) | [🔗 在魔搭上免费训练](https://modelscope.cn/gallery/gongjy/a8f1390d-78a9-4570-910c-7a360cad66a4)
 
 
 <div align="center">
