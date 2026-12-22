@@ -85,6 +85,16 @@ def setup_seed(seed: int):
     torch.backends.cudnn.benchmark = False
 
 
+# ======== FP16 权重导出 ========
+def save_fp16_weights(model, lm_config, save_dir, weight):
+    moe_suffix = '_moe' if lm_config.use_moe else ''
+    ckp = f'{save_dir}/{weight}_{lm_config.hidden_size}{moe_suffix}.pth'
+    raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+    raw_model = getattr(raw_model, '_orig_mod', raw_model)
+    state_dict = raw_model.state_dict()
+    torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
+
+
 # ======== 断点保存与续训 ========
 def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoch=0, step=0, wandb=None, save_dir='../checkpoints', **kwargs):
     os.makedirs(save_dir, exist_ok=True)

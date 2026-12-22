@@ -17,7 +17,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from model.model_minimind import MiniMindConfig
 from dataset.lm_dataset import SFTDataset
-from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, resolve_dtype
+from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, resolve_dtype, save_fp16_weights
 
 warnings.filterwarnings('ignore')
 
@@ -122,16 +122,9 @@ def train_epoch(epoch, loader, iters, teacher_model, lm_config_student, start_st
                 })
 
         if (step % args.save_interval == 0 or step == iters) and is_main_process():
-            model.eval()
-            moe_suffix = '_moe' if lm_config_student.use_moe else ''
-            ckp = f'{args.save_dir}/{args.save_weight}_{lm_config_student.hidden_size}{moe_suffix}.pth'
-            raw_model = model.module if isinstance(model, DistributedDataParallel) else model
-            raw_model = getattr(raw_model, '_orig_mod', raw_model)
-            state_dict = raw_model.state_dict()
-            torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
             lm_checkpoint(lm_config_student, weight=args.save_weight, model=model, optimizer=optimizer, scaler=scaler, epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints')
-            model.train()
-            del state_dict
+            if args.export_intermediate and not (epoch == args.epochs - 1 and step == iters):
+                save_fp16_weights(model, lm_config_student, args.save_dir, args.save_weight)
 
         del input_ids, labels, loss_mask, res, student_logits, ce_loss, distill_loss, loss
 
@@ -151,7 +144,8 @@ if __name__ == "__main__":
     parser.add_argument("--accumulation_steps", type=int, default=1, help="梯度累积步数")
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=100, help="日志打印间隔")
-    parser.add_argument("--save_interval", type=int, default=100, help="模型保存间隔")
+    parser.add_argument("--save_interval", type=int, default=100, help="续训检查点保存间隔")
+    parser.add_argument("--export_intermediate", action="store_true", help="在中间保存点额外导出 FP16 权重，默认仅在全部训练结束后导出")
     parser.add_argument("--max_seq_len", type=int, default=340, help="训练的最大截断长度（中文1token≈1.5~1.7字符）")
     parser.add_argument("--data_path", type=str, default="../dataset/sft_t2t_mini.jsonl", help="训练数据路径")
     parser.add_argument('--student_hidden_size', default=768, type=int, help="学生模型隐藏层维度")
@@ -237,7 +231,11 @@ if __name__ == "__main__":
         else:
             train_epoch(epoch, loader, len(loader), teacher_model, lm_config_student, 0, wandb, args.alpha, args.temperature)
     
-    # ========== 9. 清理分布进程 ==========
+    # ========== 9. 导出最终 FP16 权重 ==========
+    if is_main_process():
+        save_fp16_weights(model, lm_config_student, args.save_dir, args.save_weight)
+
+    # ========== 10. 清理分布进程 ==========
     if dist.is_initialized():
         dist.barrier()
         dist.destroy_process_group()
