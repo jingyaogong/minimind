@@ -186,6 +186,24 @@ def validate_gt_in_text(text, gt_list):
     nums = [float(x) for x in re.findall(r'(?<![A-Za-z0-9_.])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)', text_num)]
     return {g for g in gt_list if (s := str(g).strip()) and (any(abs(float(s.replace(',', '')) - n) < 1e-6 for n in nums) if re.fullmatch(r'[-+]?\d+(?:\.\d+)?', s.replace(',', '')) else s.lower() in text.lower())}
 
+def count_gt_hits(text, gt_list, tool_calls):
+    hits = len(validate_gt_in_text(text, gt_list))
+    if len(set(gt_list)) == len(gt_list) or len(tool_calls) != len(gt_list):
+        return hits
+    # 多道算式可能同解。仅逐项核对数字列表或对应算式，避免把推导中的重复数字算作多份答案。
+    parts = re.split(r',\s+|[，、;；\n]', text.strip())
+    if len(parts) != len(gt_list):
+        return hits
+    item_hits = 0
+    for part, gt, call in zip(parts, gt_list, tool_calls):
+        expr, sep, value = part.rpartition('=')
+        if call['name'] != 'calculate_math' or (sep and expr.strip() != call['arguments'].get('expression')):
+            return hits
+        if not all(re.fullmatch(r'[-+]?\d+(?:\.\d+)?', s.strip()) for s in (str(gt), value)):
+            return hits
+        item_hits += gt in validate_gt_in_text(value, [gt])
+    return max(hits, item_hits)
+
 def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, reward_model=None, device="cuda", turn_outputs_batch=None, unfinished_batch=None):
     rewards = torch.zeros(len(completions), device=device)
     for idx, response in enumerate(completions):
@@ -229,8 +247,7 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
             reward += 0.5 if tool_gap == 0 else -0.5 * tool_gap  # tool对齐分
             
             final_text = "" if unfinished else (answer.split('</tool_call>')[-1] if '</tool_call>' in answer else answer)
-            verified = validate_gt_in_text(final_text, gt) if gt else set()
-            if gt: reward += 2.5 * len(verified) / len(gt)  # GT分
+            if gt: reward += 2.5 * count_gt_hits(final_text, gt, tool_calls if tool_gap == 0 else []) / len(gt)  # GT分
             if unfinished: reward -= 0.5  # 未完成扣分
             reward -= rep_penalty(final_text if final_text else answer)
             rewards[idx] = max(min(reward, 3.0), -3.0)  # 总分Clip
