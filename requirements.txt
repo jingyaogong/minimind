@@ -32,6 +32,7 @@ modelscope==1.37.0
 fastapi==0.120.1
 uvicorn==0.38.0
 # torch==2.6.0
+# 昇腾 Ascend 910B/NPU: 需额外安装与 torch/CANN 版本匹配的 torch_npu，代码会自动识别 npu 与 hccl 后端
 # torchvision==0.21.0
 # peft==0.7.1
 # matplotlib==3.10.0

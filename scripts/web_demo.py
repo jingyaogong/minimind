@@ -12,6 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStream
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from trainer.trainer_utils import safe_math_eval
+from device_utils import get_default_device, is_accelerator_device, seed_device
 
 st.set_page_config(page_title="MiniMind", initial_sidebar_state="collapsed")
 
@@ -71,7 +72,7 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+device = get_default_device()
 
 # 多语言文本
 LANG_TEXTS = {
@@ -209,7 +210,7 @@ def load_model_tokenizer(model_path):
         model_path,
         trust_remote_code=True
     )
-    if torch.device(device).type == 'cuda': model = model.half()
+    if is_accelerator_device(device): model = model.half()
     model = model.eval().to(device)
     return model, tokenizer
 
@@ -308,10 +309,10 @@ def setup_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+    seed_device(seed)
+    if torch.cuda.is_available():
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
 
 def main():

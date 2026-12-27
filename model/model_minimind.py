@@ -1,4 +1,8 @@
 import math, torch, torch.nn.functional as F
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    pass
 from torch import nn
 from transformers.activations import ACT2FN
 from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
