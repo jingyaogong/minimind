@@ -17,6 +17,11 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
 from model.model_minimind import MiniMindForCausalLM
+from device_utils import (
+    empty_cache, get_default_device, get_device_name, get_device_type,
+    get_distributed_backend, get_dist_backend_from_env, set_device,
+    seed_device, supports_bfloat16,
+)
 
 # ======== 模型参数量 ========
 def get_model_params(model, config):
@@ -45,11 +50,11 @@ def Logger(content):
 
 # ======== 混合精度类型 ========
 def resolve_dtype(dtype, device):
-    if dtype != "bfloat16" or not torch.cuda.is_available() or torch.device(device).type != "cuda":
+    if dtype != "bfloat16" or get_device_type(device) not in ("cuda", "npu"):
         return dtype
-    if torch.cuda.is_bf16_supported(including_emulation=False):
+    if supports_bfloat16(device):
         return dtype
-    Logger(f"{torch.cuda.get_device_name(device)} 不原生支持 bfloat16，已回退为 float16")
+    Logger(f"{get_device_name(device)} 不原生支持 bfloat16，已回退为 float16")
     return "float16"
 
 
@@ -64,13 +69,14 @@ def get_lr(current_step, total_steps, lr, warmup_ratio=0.0):
 
 
 # ======== 分布式初始化 ========
-def init_distributed_mode():
+def init_distributed_mode(device=None):
     if int(os.environ.get("RANK", -1)) == -1:
         return 0  # 非DDP模式
 
-    dist.init_process_group(backend="nccl")
+    backend = get_dist_backend_from_env(get_distributed_backend(device))
+    dist.init_process_group(backend=backend)
     local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
+    set_device(local_rank, device)
     return local_rank
 
 
@@ -79,10 +85,10 @@ def setup_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+    seed_device(seed)
+    if torch.cuda.is_available():
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
 
 # ======== 断点保存与续训 ========
@@ -124,7 +130,7 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
         torch.save(resume_data, resume_tmp)
         os.replace(resume_tmp, resume_path)
         del state_dict, resume_data
-        torch.cuda.empty_cache()
+        empty_cache()
     else:  # 加载模式
         if os.path.exists(resume_path):
             ckp_data = torch.load(resume_path, map_location='cpu')
@@ -138,7 +144,8 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
 
 
 # ======== 模型初始化 ========
-def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda'):
+def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device=None):
+    device = device or get_default_device()
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
     model = MiniMindForCausalLM(lm_config)
 
@@ -183,7 +190,8 @@ class SkipBatchSampler(Sampler):
 
 # ======== 奖励模型 ========
 class LMForRewardModel:
-    def __init__(self, model_path, device="cuda", dtype=torch.float16):
+    def __init__(self, model_path, device=None, dtype=torch.float16):
+        device = device or get_default_device()
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
         self.model = AutoModel.from_pretrained(model_path, torch_dtype=dtype, trust_remote_code=True)
         self.model = self.model.to(device).eval()

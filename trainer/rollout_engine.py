@@ -18,6 +18,7 @@ from typing import List, Optional, Tuple
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel
 from transformers import AutoTokenizer
+from device_utils import get_default_device
 
 
 # ===== 计算每个 token 的 logprob =====
@@ -62,10 +63,10 @@ class RolloutEngine(ABC):
 
 # ===== PyTorch 原生推理引擎 =====
 class TorchRolloutEngine(RolloutEngine):
-    def __init__(self, policy_model: torch.nn.Module, tokenizer, device: str = "cuda", autocast_ctx=None):
+    def __init__(self, policy_model: torch.nn.Module, tokenizer, device: str = None, autocast_ctx=None):
         self.policy_model = policy_model
         self.tokenizer = tokenizer
-        self.device = device
+        self.device = device or get_default_device()
         self.autocast_ctx = autocast_ctx
     
     def rollout(self, prompt_ids: Tensor, attention_mask: Tensor, num_generations: int, max_new_tokens: int, temperature: float = 0.8) -> RolloutResult:
@@ -210,14 +211,14 @@ def create_rollout_engine(
     engine_type: str = "torch",
     policy_model: torch.nn.Module = None,
     tokenizer = None,
-    device: str = "cuda",
+    device: str = None,
     autocast_ctx = None,
     sglang_base_url: str = None,
     sglang_model_path: str = None,
     sglang_shared_path: str = None,
 ) -> RolloutEngine:
     if engine_type == "torch":
-        return TorchRolloutEngine(policy_model, tokenizer, device, autocast_ctx)
+        return TorchRolloutEngine(policy_model, tokenizer, device or get_default_device(), autocast_ctx)
     elif engine_type == "sglang":
         return SGLangRolloutEngine(sglang_base_url, sglang_model_path, sglang_shared_path)
     else:
