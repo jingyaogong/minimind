@@ -314,6 +314,31 @@ def setup_seed(seed):
     torch.backends.cudnn.benchmark = False
 
 
+def stream_answer(model, tokenizer, generation_kwargs, placeholder, prefix=""):
+    streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+    error = None
+
+    def generate():
+        nonlocal error
+        try:
+            model.generate(streamer=streamer, **generation_kwargs)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            streamer.on_finalized_text("", stream_end=True)
+
+    worker = Thread(target=generate)
+    worker.start()
+    answer = ""
+    for new_text in streamer:
+        answer += new_text
+        placeholder.markdown(process_assistant_content(prefix + answer, is_streaming=True), unsafe_allow_html=True)
+    worker.join()
+    if error:
+        placeholder.error(error)
+        st.stop()
+    return answer
+
+
 def main():
     model, tokenizer = load_model_tokenizer(model_path)
 
@@ -344,8 +369,8 @@ def main():
         st.markdown(
             f'<div style="display: flex; justify-content: flex-end;"><div style="display: inline-block; margin: 10px 0; padding: 8px 12px 8px 12px; background-color: #3d4450; border-radius: 22px; color: white;">{prompt}</div></div>',
             unsafe_allow_html=True)
-        messages.append({"role": "user", "content": prompt})
-        st.session_state.chat_messages.append({"role": "user", "content": prompt})
+        user_message = {"role": "user", "content": prompt}
+        chat_messages = (st.session_state.chat_messages + [user_message])[-(st.session_state.history_chat_num + 1):]
 
         placeholder = st.empty()
 
@@ -354,17 +379,15 @@ def main():
 
         tools = [t for t in TOOLS if t['function']['name'] in st.session_state.get('selected_tools', [])] or None
         sys_prompt = [] if tools else [{"role": "system", "content": "你是MiniMind，一个乐于助人、知识渊博的AI助手。请用完整且友好的方式回答用户问题。"}]
-        st.session_state.chat_messages = st.session_state.chat_messages[-(st.session_state.history_chat_num + 1):]
         template_kwargs = {"tokenize": False, "add_generation_prompt": True}
         if st.session_state.get('enable_thinking', False):
             template_kwargs["open_thinking"] = True
         if tools:
             template_kwargs["tools"] = tools
-        new_prompt = tokenizer.apply_chat_template(sys_prompt + st.session_state.chat_messages, **template_kwargs)
+        new_prompt = tokenizer.apply_chat_template(sys_prompt + chat_messages, **template_kwargs)
 
         inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
 
-        streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
         generation_kwargs = {
             "input_ids": inputs.input_ids,
             "max_length": inputs.input_ids.shape[1] + st.session_state.max_new_tokens,
@@ -375,50 +398,37 @@ def main():
             "eos_token_id": tokenizer.eos_token_id,
             "temperature": st.session_state.temperature,
             "top_p": 0.85,
-            "streamer": streamer,
         }
 
-        Thread(target=model.generate, kwargs=generation_kwargs).start()
-
-        answer = ""
-        for new_text in streamer:
-            answer += new_text
-            placeholder.markdown(process_assistant_content(answer, is_streaming=True), unsafe_allow_html=True)
-
+        answer = stream_answer(model, tokenizer, generation_kwargs, placeholder)
         full_answer = answer
         for _ in range(16):
             tool_calls = re.findall(r'<tool_call>(.*?)</tool_call>', answer, re.DOTALL)
             if not tool_calls:
                 break
-            st.session_state.chat_messages.append({"role": "assistant", "content": answer})
+            chat_messages.append({"role": "assistant", "content": answer})
             tool_results = []
             for tc_str in tool_calls:
                 try:
                     tc = json.loads(tc_str.strip())
                     result = execute_tool(tc.get('name', ''), tc.get('arguments', {}))
-                    st.session_state.chat_messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)})
+                    chat_messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)})
                     tool_results.append(f'<div style="background: rgba(90, 130, 110, 0.20); border: 1px solid rgba(150, 200, 170, 0.30); padding: 10px 12px; border-radius: 12px; margin: 6px 0;"><div style="font-size:12px;opacity:.75;display:block;margin:0 0 6px 0;line-height:1;">ToolCalled</div><div><b>{tc.get("name", "")}</b>: {json.dumps(result, ensure_ascii=False)}</div></div>')
                 except:
                     pass
             full_answer += "\n" + "\n".join(tool_results) + "\n"
             placeholder.markdown(process_assistant_content(full_answer, is_streaming=True), unsafe_allow_html=True)
-            new_prompt = tokenizer.apply_chat_template(sys_prompt + st.session_state.chat_messages, **template_kwargs)
+            new_prompt = tokenizer.apply_chat_template(sys_prompt + chat_messages, **template_kwargs)
             inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
-            streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
             generation_kwargs["input_ids"] = inputs.input_ids
             generation_kwargs["attention_mask"] = inputs.attention_mask
             generation_kwargs["max_length"] = inputs.input_ids.shape[1] + st.session_state.max_new_tokens
-            generation_kwargs["streamer"] = streamer
-            Thread(target=model.generate, kwargs=generation_kwargs).start()
-            answer = ""
-            for new_text in streamer:
-                answer += new_text
-                placeholder.markdown(process_assistant_content(full_answer + answer, is_streaming=True), unsafe_allow_html=True)
+            answer = stream_answer(model, tokenizer, generation_kwargs, placeholder, full_answer)
             full_answer += answer
-        answer = full_answer
 
-        messages.append({"role": "assistant", "content": answer})
-        st.session_state.chat_messages.append({"role": "assistant", "content": answer})
+        assistant_message = {"role": "assistant", "content": full_answer}
+        messages.extend([user_message, assistant_message])
+        st.session_state.chat_messages = chat_messages + [assistant_message]
 
 
 if __name__ == "__main__":
