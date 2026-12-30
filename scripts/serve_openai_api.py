@@ -215,12 +215,13 @@ def chat_completions(request: ChatRequest):
                 media_type="text/event-stream"
             )
         else:
+            open_thinking = request.get_open_thinking()
             new_prompt = tokenizer.apply_chat_template(
                 request.messages,
                 tokenize=False,
                 add_generation_prompt=True,
                 tools=request.tools or None,
-                open_thinking=request.get_open_thinking()
+                open_thinking=open_thinking
             )
             inputs = tokenizer(new_prompt, return_tensors="pt", truncation=True).to(device)
             with torch.no_grad():
@@ -235,7 +236,11 @@ def chat_completions(request: ChatRequest):
                     temperature=request.temperature
                 )
                 answer = tokenizer.decode(generated_ids[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
-            content, reasoning_content, tool_calls = parse_response(answer)
+            # 模板已写入 <think>，生成结束时可能还没到正文。
+            if open_thinking and '</think>' not in answer and new_prompt.rstrip().endswith('<think>'):
+                content, reasoning_content, tool_calls = '', answer.strip(), None
+            else:
+                content, reasoning_content, tool_calls = parse_response(answer)
             message = {"role": "assistant", "content": content}
             if reasoning_content:
                 message["reasoning_content"] = reasoning_content
