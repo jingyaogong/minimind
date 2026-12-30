@@ -1,9 +1,11 @@
+import argparse
 from openai import OpenAI
 
-client = OpenAI(
-    api_key="sk-123",
-    base_url="http://localhost:11434/v1"
-)
+parser = argparse.ArgumentParser()
+parser.add_argument('--api_base_url', default="http://localhost:11434/v1", help="OpenAI 兼容接口地址（默认使用 Ollama）")
+args = parser.parse_args()
+
+client = OpenAI(api_key="sk-123", base_url=args.api_base_url)
 stream = True
 conversation_history_origin = []
 conversation_history = conversation_history_origin.copy()
