@@ -1690,7 +1690,7 @@ What this experiment suggests is simple: for this kind of benchmark, the bottlen
     ```
 * Test the service interface
     ```bash
-    cd scripts && python chat_api.py
+    cd scripts && python chat_api.py --api_base_url http://localhost:8998/v1
     ```
 * API request example (compatible with OpenAI API format)
     ```bash

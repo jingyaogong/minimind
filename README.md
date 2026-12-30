@@ -1690,7 +1690,7 @@ minimind-3-exam 不是更大的基座模型，也几乎没有额外注入新知�
     ```
 * 测试服务接口
     ```bash
-    cd scripts && python chat_api.py
+    cd scripts && python chat_api.py --api_base_url http://localhost:8998/v1
     ```
 * API 请求示例（兼容 OpenAI API 格式）
     ```bash
