@@ -22,11 +22,12 @@ def init_model(args):
         moe_suffix = '_moe' if args.use_moe else ''
         ckp = os.path.join(args.save_dir, f'{args.weight}_{args.hidden_size}{moe_suffix}.pth')
         model.load_state_dict(torch.load(ckp, map_location=args.device), strict=True)
-        if args.lora_weight != 'None':
-            apply_lora(model, rank=args.lora_rank)
-            load_lora(model, os.path.join(args.save_dir, f'{args.lora_weight}_{args.hidden_size}{moe_suffix}.pth'))
     else:
         model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
+    if args.lora_weight != 'None':
+        moe_suffix = '_moe' if any('.experts.' in n for n, _ in model.named_parameters()) else ''
+        apply_lora(model.float(), rank=args.lora_rank)
+        load_lora(model, os.path.join(args.save_dir, f'{args.lora_weight}_{model.config.hidden_size}{moe_suffix}.pth'))
     get_model_params(model, model.config)
     if torch.device(args.device).type == 'cuda': model = model.half()
     return model.eval().to(args.device), tokenizer
