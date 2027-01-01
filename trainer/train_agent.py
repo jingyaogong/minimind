@@ -68,6 +68,15 @@ CHECK_ARGS = {
 }
 
 # ======== 工具调用解析与执行 ========
+def extract_answer_text(text, open_thinking=False):
+    if '</think>' in text:
+        return text.split('</think>', 1)[1].strip()
+    if open_thinking:
+        return ""
+    if '<think>' in text:
+        return text.split('<think>', 1)[0].strip()
+    return text.strip()
+
 def parse_tool_calls(text):
     calls = []
     for m in re.findall(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL):
@@ -125,7 +134,7 @@ def rollout_single(rollout_engine, tokenizer, messages, tools, max_turns=3, max_
         response_mask.extend([int(t != tokenizer.eos_token_id) for t in new_ids])
         response_old_logps.extend(new_logps)
         final_context = context + new_text
-        calls = parse_tool_calls(new_text)
+        calls = parse_tool_calls(extract_answer_text(new_text, open_thinking=open_thinking))
         if not calls:
             break
         unfinished = turn == max_turns - 1
@@ -186,7 +195,7 @@ def validate_gt_in_text(text, gt_list):
     nums = [float(x) for x in re.findall(r'(?<![A-Za-z0-9_.])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)', text_num)]
     return {g for g in gt_list if (s := str(g).strip()) and (any(abs(float(s.replace(',', '')) - n) < 1e-6 for n in nums) if re.fullmatch(r'[-+]?\d+(?:\.\d+)?', s.replace(',', '')) else s.lower() in text.lower())}
 
-def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, reward_model=None, device="cuda", turn_outputs_batch=None, unfinished_batch=None):
+def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, reward_model=None, device="cuda", turn_outputs_batch=None, unfinished_batch=None, open_thinking_batch=None):
     rewards = torch.zeros(len(completions), device=device)
     for idx, response in enumerate(completions):
         reward, answer = 0.0, response
@@ -194,15 +203,17 @@ def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, rewa
         tools = tools_batch[sample_idx]
         turn_outputs = turn_outputs_batch[idx] if turn_outputs_batch is not None else [response]
         unfinished = unfinished_batch[idx] if unfinished_batch is not None else False
-        turn_answers = [turn.split('</think>', 1)[-1].strip() if '</think>' in turn else turn.strip() for turn in turn_outputs]
-        answer = turn_answers[-1] if turn_answers else response.strip()
+        open_thinking = bool(open_thinking_batch[idx]) if open_thinking_batch is not None else False
+        turn_answers = [extract_answer_text(turn, open_thinking=open_thinking) for turn in turn_outputs]
+        answer = turn_answers[-1] if turn_answers else extract_answer_text(response, open_thinking=open_thinking)
         valid_names = {t['function']['name'] for t in tools} if tools else set()
         tool_calls = []
         for turn_answer in turn_answers: tool_calls.extend(parse_tool_calls(turn_answer))  # 解析tool调用
         reward -= 0.5 * sum(abs(turn.count('<tool_call>') - turn.count('</tool_call>')) for turn in turn_answers)  # 标签扣分
         # -------- 无工具调用：格式+reward奖励 --------
         if not tool_calls:
-            reward += 0.5 if 5 <= len(response.strip()) <= 800 else -0.5  # 长度分
+            length_text = answer if (open_thinking and '</think>' not in response) else response.strip()
+            reward += 0.5 if 5 <= len(length_text) <= 800 else -0.5  # 长度分
             if '</think>' in response:
                 think, answer = response.split('</think>', 1)
                 reward += 1.0 if 20 <= len(think.strip()) <= 300 else -0.5  # 思考长度分
@@ -266,7 +277,8 @@ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model
         old_per_token_logps = torch.tensor([old_logps + [0.0] * ((max_len - 1) - len(old_logps)) for _, _, _, old_logps in packed_samples], device=args.device, dtype=torch.float32)
         full_mask = (torch.arange(max_len, device=args.device).unsqueeze(0) < seq_lens.unsqueeze(1)).long()
 
-        rewards = calculate_rewards(prompts, completions, gt_batch, tools_batch, args.num_generations, reward_model, device=args.device, turn_outputs_batch=turn_outputs_batch, unfinished_batch=unfinished_batch)
+        open_thinking_batch = [tokenizer.decode(p, skip_special_tokens=False).endswith('<think>\n') for p in prompt_ids_batch]
+        rewards = calculate_rewards(prompts, completions, gt_batch, tools_batch, args.num_generations, reward_model, device=args.device, turn_outputs_batch=turn_outputs_batch, unfinished_batch=unfinished_batch, open_thinking_batch=open_thinking_batch)
 
         with autocast_ctx:
             res = model(input_ids, attention_mask=full_mask)
