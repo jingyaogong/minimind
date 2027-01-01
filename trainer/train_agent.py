@@ -181,10 +181,16 @@ def rollout_batch(rollout_engine, tokenizer, messages_batch, tools_batch, num_ge
     return all_completions, all_contexts, all_prompt_ids, all_response_ids, all_response_masks, all_response_old_logps, all_turn_outputs, all_unfinished
 
 # ======== Reward 计算 ========
+def num_matches(num, gt):
+    diff, decimals = abs(float(num) - float(gt)), len(num.partition('.')[2])
+    if decimals >= 2 and len(num.lstrip('+-0.').replace('.', '')) >= 3:  # 四舍五入后的结果也算命中，如 62.1371 答 62.14
+        return diff < 0.5 * 10 ** -decimals + 1e-6
+    return diff < 1e-6
+
 def validate_gt_in_text(text, gt_list):
     text, text_num = str(text), str(text).replace(',', '')
-    nums = [float(x) for x in re.findall(r'(?<![A-Za-z0-9_.])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)', text_num)]
-    return {g for g in gt_list if (s := str(g).strip()) and (any(abs(float(s.replace(',', '')) - n) < 1e-6 for n in nums) if re.fullmatch(r'[-+]?\d+(?:\.\d+)?', s.replace(',', '')) else s.lower() in text.lower())}
+    nums = re.findall(r'(?<![A-Za-z0-9_.])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)', text_num)
+    return {g for g in gt_list if (s := str(g).strip()) and (any(num_matches(n, s.replace(',', '')) for n in nums) if re.fullmatch(r'[-+]?\d+(?:\.\d+)?', s.replace(',', '')) else s.lower() in text.lower())}
 
 def calculate_rewards(prompts, completions, gt_batch, tools_batch, num_gen, reward_model=None, device="cuda", turn_outputs_batch=None, unfinished_batch=None):
     rewards = torch.zeros(len(completions), device=device)
